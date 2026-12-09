@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import numpy as np
+
+from backend.bit_packer import export_nodus_binary
+from backend.c99_codegen import generate_c_model_header
+from backend.memory_planner import compute_arena_plan
+from frontend.ir import ModelIR
+from frontend.loader import load_model_to_ir
+from nodus_math.core.gptq_ternary import (
+    evaluate_cosine_similarity,
+    rehabilitate_and_quantize_layer,
+)
+from simulator.bit_accurate import NodusSimulator
+
+
+@dataclass
+class CompileConfig:
+    max_vocab: int = 4096
+    max_sram_bytes: int = 262144  # 256 KB varsayılan MCU SRAM sınırı
+    hadamard_block_size: int | None = None  # None = otomatik, 0 = kapalı
+    enable_smoothquant: bool = False
+    smooth_alpha: float = 0.5
+    damp_percent: float = 0.05
+    gptq_block_size: int = 128
+    actorder: bool | None = None
+    verify_bit_accurate: bool = True
+    symbol_prefix: str = "nodus"
+    keep_token_ids: list[int] | None = None
+    seed: int = 42
+
+
+@dataclass
+class CompileReport:
+    model_arch: str
+    n_layers: int
+    original_vocab_size: int
+    pruned_vocab_size: int
+    fp32_weight_bytes: int
+    nodus_binary_bytes: int
+    compression_ratio: float
+    arena_plan: dict
+    nodus_bin_path: str
+    c_header_path: str
+    layer_reports: list[dict] = field(default_factory=list)
+    mean_baseline_cosine: float = 0.0
+    mean_rehabilitated_cosine: float = 0.0
+    mean_sim_cosine: float | None = None
+
+
+def _resolve_layer_calibration(
+    layer_name: str,
+    in_features: int,
+    calibration_inputs: np.ndarray | dict[str, np.ndarray] | None,
+    running_acts: np.ndarray | None,
+    rng: np.random.Generator,
+) -> np.ndarray | None:
+    if isinstance(calibration_inputs, dict):
+        if layer_name in calibration_inputs:
+            arr = np.asarray(calibration_inputs[layer_name], dtype=np.float64)
+            return arr[None, :] if arr.ndim == 1 else arr
+    if running_acts is not None and running_acts.shape[-1] == in_features:
+        return running_acts
+    if isinstance(calibration_inputs, np.ndarray):
+        arr = np.asarray(calibration_inputs, dtype=np.float64)
+        arr_2d = arr[None, :] if arr.ndim == 1 else arr
+        if arr_2d.shape[1] == in_features:
+            return arr_2d
+    # Kalibrasyon verisi verilmediyse sentetik Gauss kalibrasyon örneklemesi üret
+    n_samples = max(64, min(256, in_features * 2))
+    return rng.standard_normal((n_samples, in_features))
+
+
+def compile_model_ir(
+    model_ir: ModelIR,
+    out_dir: str | os.PathLike[str],
+    config: CompileConfig | None = None,
+    calibration_inputs: np.ndarray | dict[str, np.ndarray] | None = None,
+) -> CompileReport:
+    """
+    ModelIR üzerinde tam Nodus derleme hattını çalıştırır:
+      1. Katman-bazlı rehabilitasyon (Hadamard rotasyonu + Hessian GPTQ 1.58-bit)
+      2. Statik SRAM tensor_arena bellek planlaması ve sınır kontrolü
+      3. 2-bit ağırlık paketleme ve 32-bayt hizalı .nodus ikili dosyası ihracı
+      4. MCU Flash gömülü C99 .h başlık dosyası üretimi
+      5. Bit-accurate donanım simülatörü ile doğrulama
+    """
+    cfg = config or CompileConfig()
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+
+    # 1. SRAM bütçesini erken doğrula (uygun değilse MemoryError fırlat)
+    arena_plan = compute_arena_plan(model_ir, cfg.max_sram_bytes)
+
+    rng = np.random.default_rng(cfg.seed)
+    fp32_weight_bytes = 0
+    fp32_originals: list[tuple[np.ndarray, np.ndarray]] = []
+    layer_reports: list[dict] = []
+
+    running_acts: np.ndarray | None = None
+    if isinstance(calibration_inputs, np.ndarray):
+        arr = np.asarray(calibration_inputs, dtype=np.float64)
+        running_acts = arr[None, :] if arr.ndim == 1 else arr
+
+    # 2. Rehabilitasyon + 1.58-bit GPTQ kuantalama
+    for layer in model_ir.layers:
+        W_fp32 = np.asarray(layer.weight.data, dtype=np.float64)
+        fp32_weight_bytes += int(W_fp32.size * 4)
+
+        X_calib = _resolve_layer_calibration(
+            layer.weight.name,
+            layer.in_features,
+            calibration_inputs,
+            running_acts,
+            rng,
+        )
+
+        rehab = rehabilitate_and_quantize_layer(
+            W_fp32,
+            X_calib=X_calib,
+            hadamard_block_size=cfg.hadamard_block_size,
+            enable_smoothquant=cfg.enable_smoothquant,
+            smooth_alpha=cfg.smooth_alpha,
+            damp_percent=cfg.damp_percent,
+            gptq_block_size=cfg.gptq_block_size,
+            actorder=cfg.actorder,
+        )
+
+        layer.weight.data = rehab.W_q
+        layer.weight.scale = float(rehab.gamma)
+        layer.weight.dtype = "ternary_158"
+        layer.hadamard_block_size = int(rehab.hadamard_block_size)
+        layer.smooth_scales = rehab.smooth_scales
+        layer.metrics = {
+            "baseline_cosine": rehab.baseline_metrics.cosine_similarity,
+            "rehabilitated_cosine": rehab.rehabilitated_metrics.cosine_similarity,
+            "baseline_snr_db": rehab.baseline_metrics.snr_db,
+            "rehabilitated_snr_db": rehab.rehabilitated_metrics.snr_db,
+            "sparsity": rehab.rehabilitated_metrics.sparsity,
+        }
+
+        probe_x = X_calib[: min(16, X_calib.shape[0])] if X_calib is not None else rng.standard_normal((8, layer.in_features))
+        fp32_originals.append((W_fp32, probe_x))
+
+        # Sıralı katmanlarda bir sonraki katman için aktivasyonları ilerlet
+        if running_acts is not None and running_acts.shape[1] == layer.in_features:
+            running_acts = running_acts @ W_fp32.T
+
+        layer_reports.append(
+            {
+                "layer_id": layer.layer_id,
+                "name": layer.weight.name,
+                "shape": [layer.out_features, layer.in_features],
+                "gamma": float(rehab.gamma),
+                "hadamard_block_size": int(rehab.hadamard_block_size),
+                "baseline_cosine": rehab.baseline_metrics.cosine_similarity,
+                "rehabilitated_cosine": rehab.rehabilitated_metrics.cosine_similarity,
+                "baseline_snr_db": rehab.baseline_metrics.snr_db,
+                "rehabilitated_snr_db": rehab.rehabilitated_metrics.snr_db,
+                "sparsity": rehab.rehabilitated_metrics.sparsity,
+            }
+        )
+
+    model_ir.quant_mode = 2 if any(l.hadamard_block_size > 1 for l in model_ir.layers) else 1
+
+    # 3. 2-bit paketleme ve .nodus binary üretimi
+    nodus_bin_path = out_path / f"{cfg.symbol_prefix}_model.nodus"
+    pack_info = export_nodus_binary(model_ir, nodus_bin_path)
+
+    # 4. C99 MCU Flash header üretimi
+    c_header_path = out_path / f"{cfg.symbol_prefix}_model.h"
+    generate_c_model_header(
+        nodus_bin_path=nodus_bin_path,
+        arena_plan=arena_plan,
+        out_header_path=c_header_path,
+        symbol_prefix=cfg.symbol_prefix,
+    )
+
+    # 5. Bit-accurate donanım simülasyonu doğrulaması
+    mean_sim_cos: float | None = None
+    if cfg.verify_bit_accurate:
+        sim = NodusSimulator.from_file(nodus_bin_path)
+        sim_cosines: list[float] = []
+        for idx, (W_fp32, probe_x) in enumerate(fp32_originals):
+            y_refs = probe_x @ W_fp32.T
+            y_sims = np.stack([sim.forward_layer(idx, row) for row in probe_x], axis=0)
+            cos = evaluate_cosine_similarity(y_refs, y_sims)
+            layer_reports[idx]["sim_cosine"] = cos
+            sim_cosines.append(cos)
+        mean_sim_cos = float(np.mean(sim_cosines)) if sim_cosines else 1.0
+
+    nodus_bytes = int(pack_info["total_bytes"])
+    compression_ratio = float(fp32_weight_bytes) / float(max(nodus_bytes, 1))
+    mean_base = float(np.mean([r["baseline_cosine"] for r in layer_reports]))
+    mean_rehab = float(np.mean([r["rehabilitated_cosine"] for r in layer_reports]))
+
+    return CompileReport(
+        model_arch=model_ir.arch,
+        n_layers=len(model_ir.layers),
+        original_vocab_size=model_ir.original_vocab_size,
+        pruned_vocab_size=model_ir.vocab_size,
+        fp32_weight_bytes=fp32_weight_bytes,
+        nodus_binary_bytes=nodus_bytes,
+        compression_ratio=compression_ratio,
+        arena_plan=arena_plan,
+        nodus_bin_path=str(nodus_bin_path),
+        c_header_path=str(c_header_path),
+        layer_reports=layer_reports,
+        mean_baseline_cosine=mean_base,
+        mean_rehabilitated_cosine=mean_rehab,
+        mean_sim_cosine=mean_sim_cos,
+    )
+
+
+def compile_model(
+    model_path: str | os.PathLike[str],
+    out_dir: str | os.PathLike[str],
+    config: CompileConfig | None = None,
+    calibration_inputs: np.ndarray | dict[str, np.ndarray] | None = None,
+) -> CompileReport:
+    """
+    Diskteki .safetensors klasörünü/dosyasını veya .onnx modelini okuyup uçtan uca
+    .nodus ikili dosyası ve C99 .h başlık dosyasına derler.
+    """
+    cfg = config or CompileConfig()
+    model_ir = load_model_to_ir(
+        model_path,
+        max_vocab=cfg.max_vocab,
+        keep_token_ids=cfg.keep_token_ids,
+    )
+    return compile_model_ir(
+        model_ir,
+        out_dir=out_dir,
+        config=cfg,
+        calibration_inputs=calibration_inputs,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Nodus Compiler: 1.58-bit Model Rehabilitasyon ve C99 MCU Transcompiler"
+    )
+    parser.add_argument("--model", required=True, help="Model klasörü, .safetensors veya .onnx dosyası")
+    parser.add_argument("--out-dir", required=True, help=".nodus ve .h çıktı dizini")
+    parser.add_argument("--sram", type=int, default=262144, help="Hedef MCU SRAM bütçesi (bayt)")
+    parser.add_argument("--max-vocab", type=int, default=4096, help="Sözlük budama sınırı")
+    parser.add_argument(
+        "--hadamard-block",
+        type=int,
+        default=None,
+        help="Hadamard blok boyutu (2'nin kuvveti; 0=kapalı, boş=otomatik)",
+    )
+    parser.add_argument("--calibration", default=None, help="Kalibrasyon aktivasyonları (.npy)")
+    parser.add_argument("--prefix", default="nodus", help="Üretilen C sembol öneki")
+    parser.add_argument("--no-verify", action="store_true", help="Bit-accurate simülasyonu atla")
+    parser.add_argument("--json", action="store_true", help="Raporu JSON olarak yazdır")
+
+    args = parser.parse_args(argv)
+
+    calib = np.load(args.calibration) if args.calibration else None
+    cfg = CompileConfig(
+        max_vocab=args.max_vocab,
+        max_sram_bytes=args.sram,
+        hadamard_block_size=args.hadamard_block,
+        verify_bit_accurate=not args.no_verify,
+        symbol_prefix=args.prefix,
+    )
+    report = compile_model(args.model, args.out_dir, config=cfg, calibration_inputs=calib)
+
+    if args.json:
+        print(json.dumps(report.__dict__, indent=2))
+    else:
+        print(f"Nodus Compiler tamamlandı ({report.model_arch})")
+        print(f"  Katman sayısı       : {report.n_layers}")
+        print(f"  Sözlük budama       : {report.original_vocab_size} -> {report.pruned_vocab_size}")
+        print(f"  FP32 -> .nodus      : {report.fp32_weight_bytes} B -> {report.nodus_binary_bytes} B ({report.compression_ratio:.2f}x)")
+        print(f"  SRAM Arena          : {report.arena_plan['total_bytes']} / {report.arena_plan['max_sram_bytes']} B ({report.arena_plan['utilization_pct']}%)")
+        print(f"  RTN Ort. Kosinüs    : {report.mean_baseline_cosine:.5f}")
+        print(f"  Nodus Ort. Kosinüs  : {report.mean_rehabilitated_cosine:.5f}")
+        if report.mean_sim_cosine is not None:
+            print(f"  Bit-Accurate Sim    : {report.mean_sim_cosine:.5f}")
+        print(f"  Binary çıktısı      : {report.nodus_bin_path}")
+        print(f"  C99 Header çıktısı  : {report.c_header_path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,22 +1,64 @@
-def generate_c_model_header(nodus_bin_path: str, arena_plan: dict, out_header_path: str) -> None:
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+
+
+def _sanitize_guard(path: Path) -> str:
+    stem = re.sub(r"[^A-Za-z0-9_]", "_", path.name.upper())
+    if not stem or stem[0].isdigit():
+        stem = "NODUS_" + stem
+    return f"NODUS_GEN_{stem}"
+
+
+def generate_c_model_header(
+    nodus_bin_path: str | os.PathLike[str],
+    arena_plan: dict,
+    out_header_path: str | os.PathLike[str],
+    symbol_prefix: str = "nodus",
+) -> dict[str, int]:
     """
     .nodus ikili dosyasını okuyup doğrudan MCU Flash (.rodata) belleğine gömülebilen
-    const uint8_t nodus_weights_flash[] dizisini ve ARENA_SIZE sabitini .h dosyasına yazar.
+    taşınabilir C99 .h başlık dosyasını (NODUS_ARENA_SIZE, tampon offset'leri ve
+    const uint8_t ağırlık dizisi) üretir.
     """
-    # TODO 1: nodus_bin_path dosyasını 'rb' modunda oku
-    with open(nodus_bin_path, "rb") as f:
-        nodus_bin_data = f.read()
-    
-    # TODO 2: Baytları 16'lı satırlar halinde hex formatında (0x4E, 0x4F, ...) biçimlendir
-    hex_lines = []
-    for i in range(0, len(nodus_bin_data), 16):
-        line_bytes = nodus_bin_data[i:i+16]
-        hex_line = ", ".join(f"0x{b:02X}" for b in line_bytes)
-        hex_lines.append(hex_line)
+    bin_path = Path(nodus_bin_path)
+    out_path = Path(out_header_path)
 
-    # TODO 3: out_header_path içine #define NODUS_ARENA_SIZE ve const uint8_t dizisini yazdır
-    with open(out_header_path, "w") as f:
-        f.write(f"#define NODUS_ARENA_SIZE {len(nodus_bin_data)}\n")
-        f.write("const uint8_t nodus_weights_flash[] = {\n")
+    nodus_bin_data = bin_path.read_bytes()
+    if not nodus_bin_data:
+        raise ValueError(f".nodus dosyası boş: {bin_path}")
+
+    if "total_bytes" not in arena_plan:
+        raise KeyError("arena_plan sözlüğü 'total_bytes' anahtarını içermelidir.")
+
+    arena_size = int(arena_plan["total_bytes"])
+    flash_size = len(nodus_bin_data)
+    guard = _sanitize_guard(out_path)
+    prefix_upper = symbol_prefix.upper()
+
+    hex_lines: list[str] = []
+    for i in range(0, flash_size, 16):
+        chunk = nodus_bin_data[i : i + 16]
+        hex_lines.append("    " + ", ".join(f"0x{b:02X}u" for b in chunk))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as f:
+        f.write(f"#ifndef {guard}\n")
+        f.write(f"#define {guard}\n\n")
+        f.write("#include <stdint.h>\n\n")
+        f.write("/* Nodus Compiler tarafından otomatik üretilmiştir (C99 / malloc-free) */\n")
+        f.write(f"#define {prefix_upper}_ARENA_SIZE    {arena_size}u\n")
+        f.write(f"#define {prefix_upper}_FLASH_SIZE    {flash_size}u\n")
+        f.write(f"#define {prefix_upper}_OFFSET_X      {int(arena_plan.get('x', 0))}u\n")
+        f.write(f"#define {prefix_upper}_OFFSET_XB     {int(arena_plan.get('xb', 0))}u\n")
+        f.write(f"#define {prefix_upper}_OFFSET_HB     {int(arena_plan.get('hb', 0))}u\n")
+        f.write(f"#define {prefix_upper}_OFFSET_XQ     {int(arena_plan.get('xq', 0))}u\n")
+        f.write(f"#define {prefix_upper}_OFFSET_LOGITS {int(arena_plan.get('logits', 0))}u\n\n")
+        f.write(f"static const uint8_t {symbol_prefix}_weights_flash[{prefix_upper}_FLASH_SIZE] = {{\n")
         f.write(",\n".join(hex_lines))
-        f.write("\n};\n")
+        f.write("\n};\n\n")
+        f.write(f"#endif /* {guard} */\n")
+
+    return {"arena_bytes": arena_size, "flash_bytes": flash_size}
