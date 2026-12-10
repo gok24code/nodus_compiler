@@ -63,8 +63,23 @@ nodus_compiler/
 │   └── nodus_runtime.c            # Freestanding C99 FWHT + multiplication-free matmul_158
 ├── tests/
 │   └── test_nodus_compiler.py     # Full Python + compiled C99 verification suite
+├── figures/                       # 300 DPI ablation, outlier-sweep & Pareto charts (.png)
+├── technics.md                    # Technical capabilities, binary spec & code reference
+├── NODUS_MATHEMATICAL_MODEL.md    # Academic R&D paper, math proofs & comparative benchmarks
+├── NODUS_MATHEMATICAL_MODEL.pdf   # Print-ready A4 PDF version of the R&D paper
 └── requirements.txt
 ```
+
+---
+
+## Documentation & Research Paper
+
+For readers, engineers, and academic reviewers who want to inspect the mathematical foundations, code-level architecture, or empirical benchmarks in depth:
+
+* **[Academic R&D Paper & Mathematical Model (`NODUS_MATHEMATICAL_MODEL.md`)](./NODUS_MATHEMATICAL_MODEL.md)** — Complete formal mathematical proofs (Lloyd-Max Gaussian SQNR bound, block-diagonal FWHT outlier dispersion, Cholesky-Schur GPTQ update, `int32_t` overflow bound), 20-reference related-work review, code verification audit, and 10-seed controlled ablation studies with embedded charts.
+* **[Print-Ready Academic Paper (`NODUS_MATHEMATICAL_MODEL.pdf`)](./NODUS_MATHEMATICAL_MODEL.pdf)** — Typeset 9-page A4 PDF edition with vector equations, booktabs tables, and 300 DPI figures.
+* **[Technical Capabilities & Full Code Reference (`technics.md`)](./technics.md)** — Detailed engineering overview, `.nodus` v1 binary specification, static SRAM layout, and function-by-function repository reference.
+* **[Benchmark & Ablation Figures (`figures/`)](./figures/)** — High-resolution comparison charts (`01`–`05`) contrasting standard quantization baselines (`W8A8`, `W4A8`, Naive 1.58-bit RTN, GPTQ-only) against Nodus 1.58-bit.
 
 ---
 
