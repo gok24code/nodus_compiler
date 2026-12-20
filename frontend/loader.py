@@ -44,8 +44,10 @@ def _bf16_bytes_to_fp32(raw: bytes, shape: tuple[int, ...]) -> np.ndarray:
 
 def load_safetensors_file(file_path: str | os.PathLike[str]) -> dict[str, np.ndarray]:
     """
-    .safetensors dosyasını yükler. safetensors kütüphanesi kuruluysa onu kullanır,
-    kurulu değilse açık Safetensors ikili şartnamesine birebir uyan saf NumPy okuyucusunu çalıştırır.
+    .safetensors dosyasını yükler. safetensors kütüphanesi kuruluysa onu kullanır;
+    kurulu değilse veya NumPy'da desteklenmeyen BF16 gibi bir veri tipiyle
+    karşılaşırsa açık Safetensors ikili şartnamesine birebir uyan saf NumPy
+    okuyucusuna (BF16 -> FP32 dönüşümlü) otomatik geçiş yapar.
     """
     path = Path(file_path)
     try:
@@ -54,6 +56,13 @@ def load_safetensors_file(file_path: str | os.PathLike[str]) -> dict[str, np.nda
         return _st_load_file(str(path))
     except ImportError:
         pass
+    except Exception as exc:
+        if isinstance(exc, (FileNotFoundError, IsADirectoryError, PermissionError)):
+            raise
+        if isinstance(exc, TypeError) or "bfloat16" in str(exc).lower():
+            pass
+        else:
+            raise
 
     with path.open("rb") as f:
         header_len_bytes = f.read(8)

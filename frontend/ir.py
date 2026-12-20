@@ -6,7 +6,7 @@ import numpy as np
 class TensorIR:
     name: str
     data: np.ndarray
-    scale: float = 1.0
+    scale: float | np.ndarray = 1.0
     dtype: str = "fp32"  # "fp32", "int8", "ternary_158", "ternary_2bit"
 
 

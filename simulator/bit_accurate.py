@@ -7,9 +7,11 @@ import numpy as np
 
 from backend.bit_packer import (
     FORMAT_VERSION,
+    FORMAT_VERSION_PER_ROW,
     HEADER_STRUCT,
     LAYER_DESC_STRUCT,
     MAGIC_NUMBER,
+    SUPPORTED_FORMAT_VERSIONS,
 )
 
 
@@ -18,7 +20,7 @@ class NodusLayerBinary:
     layer_id: int
     in_features: int
     out_features: int
-    gamma: float
+    gamma: float | np.ndarray
     hadamard_block_size: int
     packed_weights: np.ndarray  # (out_features, row_bytes) uint8
 
@@ -164,18 +166,19 @@ def quantize_activation_int8_hw(x: np.ndarray) -> tuple[np.ndarray, float]:
 def matmul_158_reference(
     packed_weights: np.ndarray,
     x_q: np.ndarray,
-    gamma: float,
+    gamma: float | np.ndarray,
     scale_x: float,
     in_features: int | None = None,
     out_features: int | None = None,
 ) -> np.ndarray:
     """
-    C99 donanım motoru (nodus_matmul_158) ile birebir aynı çarpma-içermeyen tam sayı
-    toplama/çıkarma mantığını işletir.
+    C99 donanım motoru (nodus_matmul_158 / nodus_matmul_158_per_row) ile birebir aynı
+    çarpma-içermeyen tam sayı toplama/çıkarma mantığını işletir.
 
     packed_weights: (out_features, row_bytes) 2D uint8 dizisi veya 1D uint8 dizisi
                     (1D verilmişse in_features ve out_features zorunludur).
     x_q: (in_features,) int8 dizisi.
+    gamma: skaler float (per-tensor, v1) veya (out_features,) float32 dizisi (per-row, v2).
     """
     x_arr = np.asarray(x_q, dtype=np.int8).reshape(-1)
     if in_features is None:
@@ -198,7 +201,21 @@ def matmul_158_reference(
             out_features = w_arr.size // row_bytes
         w_2d = w_arr[: out_features * row_bytes].reshape(out_features, row_bytes)
 
-    combined_scale = np.float32(np.float32(gamma) * np.float32(scale_x))
+    gamma_arr = np.asarray(gamma, dtype=np.float32)
+    is_per_row = gamma_arr.ndim > 0
+    if is_per_row:
+        row_gammas = gamma_arr.reshape(-1)
+        if row_gammas.size != out_features:
+            raise ValueError(
+                f"per-row gamma uzunluğu ({row_gammas.size}) != out_features ({out_features})"
+            )
+        sx_f32 = np.float32(scale_x)
+        scalar_combined = np.float32(0.0)
+    else:
+        row_gammas = None
+        sx_f32 = np.float32(scale_x)
+        scalar_combined = np.float32(np.float32(gamma_arr) * sx_f32)
+
     out = np.zeros(out_features, dtype=np.float32)
 
     for i in range(out_features):
@@ -216,6 +233,11 @@ def matmul_158_reference(
                     acc += int(x_arr[j])
                 elif code == 2:
                     acc -= int(x_arr[j])
+        if is_per_row:
+            assert row_gammas is not None
+            combined_scale = np.float32(np.float32(row_gammas[i]) * sx_f32)
+        else:
+            combined_scale = scalar_combined
         out[i] = np.float32(np.float32(acc) * combined_scale)
 
     return out
@@ -247,16 +269,35 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
 
     if magic != MAGIC_NUMBER:
         raise ValueError(f"Geçersiz magic_number: 0x{magic:08X} (beklenen 0x{MAGIC_NUMBER:08X})")
-    if version != FORMAT_VERSION:
-        raise ValueError(f"Desteklenmeyen sürüm: {version} (beklenen {FORMAT_VERSION})")
+    if version not in SUPPORTED_FORMAT_VERSIONS:
+        raise ValueError(
+            f"Desteklenmeyen sürüm: {version} (beklenen {SUPPORTED_FORMAT_VERSIONS})"
+        )
 
-    scales = np.frombuffer(raw, dtype="<f4", count=n_layers, offset=HEADER_STRUCT.size)
+    raw_descs: list[tuple[int, int, int, int]] = []
+    for idx in range(n_layers):
+        raw_descs.append(
+            LAYER_DESC_STRUCT.unpack_from(
+                raw, layer_desc_offset + idx * LAYER_DESC_STRUCT.size
+            )
+        )
+
+    if version == FORMAT_VERSION_PER_ROW:
+        total_scales = sum(int(d[1]) for d in raw_descs)
+        expected_scale_bytes = total_scales * 4
+        if HEADER_STRUCT.size + expected_scale_bytes > layer_desc_offset:
+            raise ValueError("v2 per-row ölçek tablosu layer_desc_offset sınırını aşıyor.")
+        all_scales = np.frombuffer(
+            raw, dtype="<f4", count=total_scales, offset=HEADER_STRUCT.size
+        )
+    else:
+        all_scales = np.frombuffer(
+            raw, dtype="<f4", count=n_layers, offset=HEADER_STRUCT.size
+        )
 
     layers: list[NodusLayerBinary] = []
-    for idx in range(n_layers):
-        in_f, out_f, w_off, h_blk = LAYER_DESC_STRUCT.unpack_from(
-            raw, layer_desc_offset + idx * LAYER_DESC_STRUCT.size
-        )
+    scale_cursor = 0
+    for idx, (in_f, out_f, w_off, h_blk) in enumerate(raw_descs):
         row_bytes = (in_f + 3) // 4
         n_bytes = out_f * row_bytes
         start = weights_offset + w_off
@@ -264,12 +305,17 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
         if end > len(raw):
             raise ValueError(f"Katman {idx} ağırlık bloğu dosya sonunu aşıyor.")
         packed = np.frombuffer(raw[start:end], dtype=np.uint8).reshape(out_f, row_bytes).copy()
+        if version == FORMAT_VERSION_PER_ROW:
+            layer_gamma: float | np.ndarray = all_scales[scale_cursor : scale_cursor + out_f].astype(np.float32).copy()
+            scale_cursor += out_f
+        else:
+            layer_gamma = float(all_scales[idx])
         layers.append(
             NodusLayerBinary(
                 layer_id=idx,
                 in_features=int(in_f),
                 out_features=int(out_f),
-                gamma=float(scales[idx]),
+                gamma=layer_gamma,
                 hadamard_block_size=int(h_blk),
                 packed_weights=packed,
             )

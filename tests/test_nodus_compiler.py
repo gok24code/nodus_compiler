@@ -4,15 +4,20 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 import numpy as np
 
 from backend.bit_packer import (
     ALIGNMENT_BYTES,
+    FORMAT_VERSION,
+    FORMAT_VERSION_PER_ROW,
     HEADER_STRUCT,
     export_nodus_binary,
     pack_ternary_matrix,
@@ -22,7 +27,12 @@ from backend.c99_codegen import generate_c_model_header
 from backend.memory_planner import compute_arena_plan
 from compiler import CompileConfig, compile_model, main as cli_main
 from frontend.ir import LayerIR, ModelIR, TensorIR
-from frontend.loader import load_model_to_ir, load_onnx_to_ir, save_safetensors_file
+from frontend.loader import (
+    load_model_to_ir,
+    load_onnx_to_ir,
+    load_safetensors_file,
+    save_safetensors_file,
+)
 from nodus_math.core.gptq_ternary import (
     apply_channel_smoothing,
     compute_smooth_scales,
@@ -180,6 +190,36 @@ class TestPhase1MathCore(unittest.TestCase):
         self.assertTrue(np.all(res.W_q == 0))
         self.assertEqual(res.metrics.cosine_similarity, 1.0)
 
+    def test_per_row_outperforms_per_tensor_on_heterogeneous_rows(self):
+        rng = np.random.default_rng(77)
+        W = rng.standard_normal((128, 128)) * 0.05
+        # Çıkış kanalları arasında gerçek LLM'lerdeki gibi geniş norm farkları oluştur
+        row_scales = np.geomspace(0.05, 5.0, 128)[:, None]
+        W = W * row_scales
+        X = rng.standard_normal((256, 128))
+
+        res_tensor = rehabilitate_and_quantize_layer(W, X_calib=X, per_row=False)
+        res_row = rehabilitate_and_quantize_layer(W, X_calib=X, per_row=True)
+
+        self.assertIsInstance(res_tensor.gamma, float)
+        self.assertIsInstance(res_row.gamma, np.ndarray)
+        self.assertEqual(res_row.gamma.shape, (128,))
+
+        # Per-tensor küçük normlu çıkış satırlarını tamamen sıfırlarken per-row hepsini korur
+        zero_rows_tensor = int(np.sum(np.all(res_tensor.W_q == 0, axis=1)))
+        zero_rows_row = int(np.sum(np.all(res_row.W_q == 0, axis=1)))
+        self.assertGreater(zero_rows_tensor, 20)
+        self.assertEqual(zero_rows_row, 0)
+
+        self.assertGreater(
+            res_row.rehabilitated_metrics.snr_db,
+            res_tensor.rehabilitated_metrics.snr_db + 1.5,
+        )
+        self.assertGreater(
+            res_row.rehabilitated_metrics.cosine_similarity,
+            res_tensor.rehabilitated_metrics.cosine_similarity + 0.04,
+        )
+
 
 class TestPhase2FrontendLoaders(unittest.TestCase):
     def test_safetensors_loader_and_vocab_pruning(self):
@@ -238,6 +278,48 @@ class TestPhase2FrontendLoaders(unittest.TestCase):
             # MatMul ağırlığı (out, in) = (16, 48) olacak şekilde transpoze edilmelidir
             self.assertEqual(ir.layers[1].weight.data.shape, (16, 48))
             self.assertTrue(np.allclose(ir.layers[1].weight.data, w1_in_out.T))
+
+    def test_bf16_safetensors_fallback_when_safetensors_pkg_fails(self):
+        # Geçerli bir BF16 safetensors dosyası oluştur
+        arr_f32 = np.array([[1.0, -2.5, 0.25, 3.5], [-0.5, 0.0, 4.0, -1.25]], dtype="<f4")
+        u32 = arr_f32.view("<u4")
+        bf16_u16 = (u32 >> 16).astype("<u2")
+        raw_payload = bf16_u16.tobytes()
+
+        header_obj = {
+            "w_bf16": {
+                "dtype": "BF16",
+                "shape": list(arr_f32.shape),
+                "data_offsets": [0, len(raw_payload)],
+            }
+        }
+        header_bytes = json.dumps(header_obj, separators=(",", ":")).encode("utf-8")
+
+        fake_st_pkg = types.ModuleType("safetensors")
+        fake_st_np = types.ModuleType("safetensors.numpy")
+
+        def _failing_load_file(_path: str):
+            raise TypeError("data type 'bfloat16' not understood")
+
+        fake_st_np.load_file = _failing_load_file  # type: ignore[attr-defined]
+        fake_st_pkg.numpy = fake_st_np  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = Path(tmp) / "bf16_model.safetensors"
+            with st_path.open("wb") as f:
+                f.write(struct.pack("<Q", len(header_bytes)))
+                f.write(header_bytes)
+                f.write(raw_payload)
+
+            with mock.patch.dict(
+                sys.modules,
+                {"safetensors": fake_st_pkg, "safetensors.numpy": fake_st_np},
+            ):
+                loaded = load_safetensors_file(st_path)
+
+            self.assertIn("w_bf16", loaded)
+            self.assertEqual(loaded["w_bf16"].dtype, np.float32)
+            self.assertTrue(np.allclose(loaded["w_bf16"], arr_f32, atol=1e-6))
 
 
 class TestPhase3PackerMemoryAndSimulator(unittest.TestCase):
@@ -333,6 +415,52 @@ class TestPhase3PackerMemoryAndSimulator(unittest.TestCase):
             hdr_text = hdr_path.read_text(encoding="utf-8")
             self.assertIn(f"#define NODUS_ARENA_SIZE    {plan['total_bytes']}u", hdr_text)
             self.assertIn(f"#define NODUS_FLASH_SIZE    {bin_path.stat().st_size}u", hdr_text)
+
+    def test_v2_per_row_binary_export_and_simulator_roundtrip(self):
+        rng = np.random.default_rng(101)
+        W_q0 = rng.choice([-1, 0, 1], size=(16, 32)).astype(np.int8)
+        W_q1 = rng.choice([-1, 0, 1], size=(32, 16)).astype(np.int8)
+        g0 = np.linspace(0.05, 0.5, 16, dtype=np.float32)
+        g1 = np.linspace(0.1, 0.8, 32, dtype=np.float32)
+        ir = ModelIR(
+            arch="v2_test",
+            dim=32,
+            hidden_dim=64,
+            n_layers=2,
+            n_heads=2,
+            vocab_size=64,
+            seq_len=32,
+            layers=[
+                LayerIR(0, "linear", TensorIR("l0", W_q0, scale=g0, dtype="ternary_158"), 32, 16, hadamard_block_size=32),
+                LayerIR(1, "linear", TensorIR("l1", W_q1, scale=g1, dtype="ternary_158"), 16, 32, hadamard_block_size=16),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_path = Path(tmp) / "m_v2.nodus"
+            pack_info = export_nodus_binary(ir, bin_path)
+            self.assertEqual(pack_info["format_version"], FORMAT_VERSION_PER_ROW)
+            self.assertEqual(pack_info["scale_mode"], "per_row")
+            self.assertEqual(pack_info["weights_offset"] % ALIGNMENT_BYTES, 0)
+
+            loaded = load_nodus_binary(bin_path)
+            self.assertEqual(loaded.version, FORMAT_VERSION_PER_ROW)
+            self.assertTrue(np.allclose(loaded.layers[0].gamma, g0, atol=1e-7))
+            self.assertTrue(np.allclose(loaded.layers[1].gamma, g1, atol=1e-7))
+
+            x_q = rng.integers(-127, 128, size=32, dtype=np.int8)
+            scale_x = 0.03
+            y_sim = matmul_158_reference(
+                loaded.layers[0].packed_weights,
+                x_q,
+                gamma=loaded.layers[0].gamma,
+                scale_x=scale_x,
+                in_features=32,
+                out_features=16,
+            )
+            y_ref = (W_q0.astype(np.int32) @ x_q.astype(np.int32)).astype(np.float32) * (
+                g0 * np.float32(scale_x)
+            )
+            self.assertTrue(np.allclose(y_sim, y_ref, atol=1e-6))
 
 
 class TestPhase4And5EndToEndPythonAndC99(unittest.TestCase):
@@ -446,9 +574,11 @@ int main(void) {{
                 encoding="utf-8",
             )
 
-            exe_path = tmp_path / "nodus_c99_test"
+            cc_bin = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+            self.assertIsNotNone(cc_bin, msg="C99 derleyicisi (cc/gcc/clang) bulunamadı.")
+            exe_path = tmp_path / ("nodus_c99_test.exe" if sys.platform == "win32" else "nodus_c99_test")
             compile_cmd = [
-                "cc",
+                cc_bin,
                 "-std=c99",
                 "-Wall",
                 "-Wextra",
@@ -473,6 +603,52 @@ int main(void) {{
             self.assertTrue(
                 np.allclose(y1_c, y1_py, atol=1e-5, rtol=1e-5),
                 msg=f"Maksimum fark: {float(np.max(np.abs(y1_c - y1_py)))}",
+            )
+
+            # Geriye dönük uyumluluk: v1 (per-tensor) da C99 runtime ile bit-exact çalışmalı
+            out_dir_v1 = tmp_path / "compiled_v1"
+            report_v1 = compile_model(
+                model_dir,
+                out_dir_v1,
+                config=CompileConfig(
+                    max_vocab=128,
+                    max_sram_bytes=65536,
+                    per_row_scales=False,
+                    verify_bit_accurate=True,
+                ),
+                calibration_inputs=X_calib,
+            )
+            loaded_v1 = load_nodus_binary(report_v1.nodus_bin_path)
+            self.assertEqual(loaded_v1.version, FORMAT_VERSION)
+            sim_v1 = NodusSimulator(loaded_v1)
+            y1_py_v1 = sim_v1.forward_layer(1, sim_v1.forward_layer(0, x_test))
+
+            exe_path_v1 = tmp_path / ("nodus_c99_v1.exe" if sys.platform == "win32" else "nodus_c99_v1")
+            res_cc_v1 = subprocess.run(
+                [
+                    cc_bin,
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pedantic",
+                    f"-I{REPO_ROOT / 'runtime_c'}",
+                    f"-I{out_dir_v1}",
+                    str(REPO_ROOT / "runtime_c" / "nodus_runtime.c"),
+                    str(driver_c),
+                    "-o",
+                    str(exe_path_v1),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_cc_v1.returncode, 0, msg=f"C99 v1 derleme hatası:\n{res_cc_v1.stderr}")
+            res_run_v1 = subprocess.run([str(exe_path_v1)], capture_output=True, text=True)
+            self.assertEqual(res_run_v1.returncode, 0)
+            y1_c_v1 = np.array([float(line) for line in res_run_v1.stdout.strip().splitlines()], dtype=np.float32)
+            self.assertTrue(
+                np.allclose(y1_c_v1, y1_py_v1, atol=1e-5, rtol=1e-5),
+                msg=f"v1 maksimum fark: {float(np.max(np.abs(y1_c_v1 - y1_py_v1)))}",
             )
 
     def test_cli_entrypoint(self):

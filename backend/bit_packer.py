@@ -9,6 +9,8 @@ from frontend.ir import ModelIR
 
 MAGIC_NUMBER = 0x4E4F4455  # "NODU"
 FORMAT_VERSION = 1
+FORMAT_VERSION_PER_ROW = 2
+SUPPORTED_FORMAT_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_PER_ROW)
 
 # 64-baytlık sabit başlık (runtime_c/nodus_runtime.h::NodusHeader ile birebir eşleşir)
 HEADER_STRUCT = struct.Struct("<IHHIIIIIIIII20s")
@@ -88,17 +90,45 @@ def pack_ternary_matrix(W_q: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(packed)
 
 
-def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> dict[str, int]:
+def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> dict[str, int | str]:
     """
     64-baytlık NodusHeader, float32 ölçek tablosu, 16-baytlık katman tanımlayıcıları ve
     32-bayt hizalı 2-bit paketli ağırlıkları .nodus ikili dosyasına yazar.
+
+    Biçim sürümleri:
+      - v1 (FORMAT_VERSION): Katman başına tek skaler float32 ölçek (per-tensor).
+      - v2 (FORMAT_VERSION_PER_ROW): Katman başına out_features adet float32 ölçek (per-row).
     """
     n_layers = len(model_ir.layers)
     if n_layers == 0:
         raise ValueError("Dışa aktarılacak en az 1 katman bulunmalıdır.")
 
+    use_per_row = any(np.asarray(layer.weight.scale).ndim > 0 for layer in model_ir.layers)
+    format_version = FORMAT_VERSION_PER_ROW if use_per_row else FORMAT_VERSION
+
     scale_table_offset = HEADER_STRUCT.size
-    scale_table = np.array([float(layer.weight.scale) for layer in model_ir.layers], dtype="<f4")
+    if use_per_row:
+        per_layer_scales: list[np.ndarray] = []
+        for layer in model_ir.layers:
+            W_q = np.asarray(layer.weight.data, dtype=np.int8)
+            if W_q.ndim != 2:
+                raise ValueError(f"Katman '{layer.weight.name}' 2D olmalıdır, alınan: {W_q.shape}")
+            out_features = int(W_q.shape[0])
+            raw_scale = np.asarray(layer.weight.scale, dtype="<f4")
+            if raw_scale.ndim == 0:
+                per_layer_scales.append(np.full(out_features, float(raw_scale), dtype="<f4"))
+            else:
+                flat_scale = raw_scale.reshape(-1)
+                if flat_scale.size != out_features:
+                    raise ValueError(
+                        f"Katman '{layer.weight.name}' per-row ölçek uzunluğu ({flat_scale.size}) "
+                        f"!= out_features ({out_features})."
+                    )
+                per_layer_scales.append(np.ascontiguousarray(flat_scale, dtype="<f4"))
+        scale_table = np.concatenate(per_layer_scales).astype("<f4", copy=False)
+    else:
+        scale_table = np.array([float(layer.weight.scale) for layer in model_ir.layers], dtype="<f4")
+
     layer_desc_offset = scale_table_offset + scale_table.nbytes
     weights_offset = _align_up(layer_desc_offset + n_layers * LAYER_DESC_STRUCT.size, ALIGNMENT_BYTES)
 
@@ -135,7 +165,7 @@ def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> 
     quant_mode = 2 if max_hadamard_block > 0 else int(model_ir.quant_mode or 1)
     header_bytes = HEADER_STRUCT.pack(
         MAGIC_NUMBER,
-        FORMAT_VERSION,
+        format_version,
         quant_mode,
         int(model_ir.dim),
         int(model_ir.hidden_dim),
@@ -171,4 +201,6 @@ def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> 
         "weights_offset": weights_offset,
         "weights_bytes": current_weight_offset,
         "n_layers": n_layers,
+        "format_version": format_version,
+        "scale_mode": "per_row" if use_per_row else "per_tensor",
     }

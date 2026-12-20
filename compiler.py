@@ -29,6 +29,7 @@ class CompileConfig:
     damp_percent: float = 0.05
     gptq_block_size: int = 128
     actorder: bool | None = None
+    per_row_scales: bool = True
     verify_bit_accurate: bool = True
     symbol_prefix: str = "nodus"
     keep_token_ids: list[int] | None = None
@@ -129,10 +130,15 @@ def compile_model_ir(
             damp_percent=cfg.damp_percent,
             gptq_block_size=cfg.gptq_block_size,
             actorder=cfg.actorder,
+            per_row=cfg.per_row_scales,
         )
 
         layer.weight.data = rehab.W_q
-        layer.weight.scale = float(rehab.gamma)
+        layer.weight.scale = (
+            np.asarray(rehab.gamma, dtype=np.float32)
+            if cfg.per_row_scales
+            else float(rehab.gamma)
+        )
         layer.weight.dtype = "ternary_158"
         layer.hadamard_block_size = int(rehab.hadamard_block_size)
         layer.smooth_scales = rehab.smooth_scales
@@ -151,20 +157,24 @@ def compile_model_ir(
         if running_acts is not None and running_acts.shape[1] == layer.in_features:
             running_acts = running_acts @ W_fp32.T
 
-        layer_reports.append(
-            {
-                "layer_id": layer.layer_id,
-                "name": layer.weight.name,
-                "shape": [layer.out_features, layer.in_features],
-                "gamma": float(rehab.gamma),
-                "hadamard_block_size": int(rehab.hadamard_block_size),
-                "baseline_cosine": rehab.baseline_metrics.cosine_similarity,
-                "rehabilitated_cosine": rehab.rehabilitated_metrics.cosine_similarity,
-                "baseline_snr_db": rehab.baseline_metrics.snr_db,
-                "rehabilitated_snr_db": rehab.rehabilitated_metrics.snr_db,
-                "sparsity": rehab.rehabilitated_metrics.sparsity,
-            }
-        )
+        gamma_arr = np.asarray(rehab.gamma, dtype=np.float64)
+        layer_entry: dict = {
+            "layer_id": layer.layer_id,
+            "name": layer.weight.name,
+            "shape": [layer.out_features, layer.in_features],
+            "gamma": float(np.mean(gamma_arr)) if gamma_arr.ndim > 0 else float(gamma_arr),
+            "scale_mode": "per_row" if cfg.per_row_scales else "per_tensor",
+            "hadamard_block_size": int(rehab.hadamard_block_size),
+            "baseline_cosine": rehab.baseline_metrics.cosine_similarity,
+            "rehabilitated_cosine": rehab.rehabilitated_metrics.cosine_similarity,
+            "baseline_snr_db": rehab.baseline_metrics.snr_db,
+            "rehabilitated_snr_db": rehab.rehabilitated_metrics.snr_db,
+            "sparsity": rehab.rehabilitated_metrics.sparsity,
+        }
+        if gamma_arr.ndim > 0:
+            layer_entry["gamma_min"] = float(np.min(gamma_arr))
+            layer_entry["gamma_max"] = float(np.max(gamma_arr))
+        layer_reports.append(layer_entry)
 
     model_ir.quant_mode = 2 if any(l.hadamard_block_size > 1 for l in model_ir.layers) else 1
 
@@ -255,6 +265,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Hadamard blok boyutu (2'nin kuvveti; 0=kapalı, boş=otomatik)",
     )
+    parser.add_argument(
+        "--scale-mode",
+        choices=("per-row", "per-tensor"),
+        default="per-row",
+        help="Ağırlık ölçekleme granülaritesi (per-row = satır başına, per-tensor = katman başına)",
+    )
     parser.add_argument("--calibration", default=None, help="Kalibrasyon aktivasyonları (.npy)")
     parser.add_argument("--prefix", default="nodus", help="Üretilen C sembol öneki")
     parser.add_argument("--no-verify", action="store_true", help="Bit-accurate simülasyonu atla")
@@ -267,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         max_vocab=args.max_vocab,
         max_sram_bytes=args.sram,
         hadamard_block_size=args.hadamard_block,
+        per_row_scales=(args.scale_mode == "per-row"),
         verify_bit_accurate=not args.no_verify,
         symbol_prefix=args.prefix,
     )

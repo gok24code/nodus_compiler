@@ -4,8 +4,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define NODUS_MAGIC_NUMBER    0x4E4F4455u /* "NODU" */
-#define NODUS_FORMAT_VERSION  1u
+#define NODUS_MAGIC_NUMBER      0x4E4F4455u /* "NODU" */
+#define NODUS_FORMAT_VERSION    1u          /* v1: per-tensor (katman başına 1 ölçek) */
+#define NODUS_FORMAT_VERSION_V2 2u          /* v2: per-row (satır başına 1 ölçek) */
 
 #define NODUS_OK              0
 #define NODUS_ERR_NULL       -1
@@ -66,6 +67,9 @@ int   nodus_fwht_f32(float* x, int n, int block_size);
 float nodus_quantize_activation_int8(int8_t* x_q, const float* x, int n);
 void  nodus_matmul_158(float* out, const int8_t* x_q, const uint8_t* w_packed,
                        int in_features, int out_features, float gamma, float scale_x);
+void  nodus_matmul_158_per_row(float* out, const int8_t* x_q, const uint8_t* w_packed,
+                               int in_features, int out_features,
+                               const float* row_gammas, float scale_x);
 int   nodus_layer_forward(const NodusModel* model, uint32_t layer_idx,
                           float* out, const float* in,
                           float* scratch_f32, int8_t* scratch_i8);

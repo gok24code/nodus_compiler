@@ -15,25 +15,36 @@ class QuantizationMetrics:
 @dataclass
 class QuantizationResult:
     W_q: np.ndarray
-    gamma: float
+    gamma: float | np.ndarray
     metrics: QuantizationMetrics
 
 
 @dataclass
 class RehabilitationResult:
     W_q: np.ndarray
-    gamma: float
+    gamma: float | np.ndarray
     hadamard_block_size: int
     smooth_scales: np.ndarray | None
     baseline_metrics: QuantizationMetrics
     rehabilitated_metrics: QuantizationMetrics
 
 
-def quantize_ternary_absmean(W: np.ndarray) -> tuple[np.ndarray, float]:
+def quantize_ternary_absmean(
+    W: np.ndarray,
+    per_row: bool = False,
+) -> tuple[np.ndarray, float | np.ndarray]:
     """
     FP32/FP64 ağırlık matrisini {-1, 0, +1} (int8) ve AbsMean ölçeğine (gamma) çevirir.
+    per_row=True ise her çıkış kanalı (satır) için ayrı ölçek vektörü üretir.
     """
     W_f = np.asarray(W, dtype=np.float64)
+    if per_row and W_f.ndim == 2:
+        mean_abs = np.mean(np.abs(W_f), axis=1)
+        gamma = np.where(mean_abs >= 1e-12, mean_abs + 1e-8, 1.0)
+        W_q = np.clip(np.round(W_f / gamma[:, None]), -1.0, 1.0).astype(np.int8)
+        W_q[mean_abs < 1e-12] = 0
+        return W_q, gamma.astype(np.float64)
+
     mean_abs = float(np.mean(np.abs(W_f)))
     if mean_abs < 1e-12:
         return np.zeros(W_f.shape, dtype=np.int8), 1.0
@@ -75,7 +86,7 @@ def evaluate_cosine_similarity(y_ref: np.ndarray, y_approx: np.ndarray) -> float
         return float(np.dot(ref, approx) / (norm_ref * norm_approx))
 
     ref_2d = ref.reshape(-1, ref.shape[-1])
-    approx_2d = approx.reshape(-1, approx.shape[-1])
+    approx_2d = approx.reshape(-1, approx.shape[-1]) # reference ve approximity vektör uzayının aynı olması gerekiyor.
     dots = np.sum(ref_2d * approx_2d, axis=-1)
     norms_ref = np.linalg.norm(ref_2d, axis=-1)
     norms_approx = np.linalg.norm(approx_2d, axis=-1)
@@ -155,7 +166,7 @@ def apply_channel_smoothing(
 
 def _optimal_ternary_scale(W: np.ndarray, n_iters: int = 5) -> float:
     """
-    L2 kaybını ||W - gamma * Q||_F^2 minimize eden optimal ternary ölçeği (gamma) bulur.
+    L2 kaybını ||W - gamma * Q||_F^2 minimize eden optimal per-tensor ternary ölçeği (gamma) bulur.
     """
     mean_abs = float(np.mean(np.abs(W)))
     if mean_abs < 1e-12:
@@ -175,6 +186,71 @@ def _optimal_ternary_scale(W: np.ndarray, n_iters: int = 5) -> float:
             break
         gamma = gamma_new
     return float(gamma)
+
+
+def _optimal_ternary_scales_per_row(W: np.ndarray, n_iters: int = 5) -> np.ndarray:
+    """
+    Her çıkış satırı i için ||W_i - gamma_i * Q_i||_2^2 kaybını minimize eden
+    vektörize per-row ternary ölçek vektörünü (out_features,) hesaplar.
+    """
+    mean_abs = np.mean(np.abs(W), axis=1)
+    active = mean_abs >= 1e-12
+    gamma = np.where(active, mean_abs, 1.0).astype(np.float64)
+
+    for _ in range(n_iters):
+        q = np.clip(np.round(W / gamma[:, None]), -1.0, 1.0)
+        denom = np.sum(q * q, axis=1)
+        num = np.sum(W * q, axis=1)
+        valid = active & (denom >= 1e-12)
+        gamma_new = gamma.copy()
+        cand = np.divide(num, denom, out=np.zeros_like(num), where=valid)
+        update = valid & (cand > 1e-12)
+        gamma_new[update] = cand[update]
+        if float(np.max(np.abs(gamma_new - gamma) / np.maximum(gamma, 1e-12))) < 1e-6:
+            gamma = gamma_new
+            break
+        gamma = gamma_new
+
+    return gamma
+
+
+def _refine_per_row_scales(
+    W_orig: np.ndarray,
+    W_q: np.ndarray,
+    gamma: np.ndarray,
+    X_2d: np.ndarray | None,
+    y_ref: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Satır-bazlı kapalı form optimal gamma ince ayarı:
+      X_2d varsa min_{gamma_i} ||X w_i - gamma_i X q_i||_2^2,
+      yoksa     min_{gamma_i} ||w_i - gamma_i q_i||_2^2.
+    Negatif korelasyonlu satırlarda işaret çevirerek (Q_i -> -Q_i) gamma_i > 0 korur.
+    """
+    W_q_out = W_q.copy()
+    gamma_out = gamma.astype(np.float64).copy()
+
+    if X_2d is not None:
+        ref = y_ref if y_ref is not None else (X_2d @ W_orig.T)
+        y_unit = X_2d @ W_q_out.astype(np.float64).T
+        num = np.sum(ref * y_unit, axis=0)
+        denom = np.sum(y_unit * y_unit, axis=0)
+    else:
+        q_f = W_q_out.astype(np.float64)
+        num = np.sum(W_orig * q_f, axis=1)
+        denom = np.sum(q_f * q_f, axis=1)
+
+    valid = denom > 1e-12
+    gamma_opt = np.divide(num, denom, out=np.zeros_like(num), where=valid)
+
+    pos = valid & (gamma_opt > 1e-12)
+    neg = valid & (gamma_opt < -1e-12)
+    gamma_out[pos] = gamma_opt[pos]
+    if np.any(neg):
+        W_q_out[neg] = -W_q_out[neg]
+        gamma_out[neg] = -gamma_opt[neg]
+
+    return W_q_out, gamma_out
 
 
 def _compute_hessian_inv_cholesky(H: np.ndarray, damp_percent: float = 0.01) -> np.ndarray:
@@ -209,22 +285,28 @@ def _compute_hessian_inv_cholesky(H: np.ndarray, damp_percent: float = 0.01) -> 
 
 def _eval_int8_matmul(
     W_q: np.ndarray,
-    gamma: float,
+    gamma: float | np.ndarray,
     X: np.ndarray,
 ) -> np.ndarray:
-    """INT8 aktivasyon kuantalaması ile ternary matris çarpımı simüle eder."""
+    """
+    INT8 aktivasyon kuantalaması ile ternary matris çarpımı simüle eder.
+    gamma skaler (per-tensor) veya (out_features,) vektörü (per-row) olabilir.
+    """
     X_arr = np.asarray(X, dtype=np.float64)
+    gamma_arr = np.asarray(gamma, dtype=np.float64)
+
     if X_arr.ndim == 1:
         x_q, scale_x = quantize_activation_int8(X_arr)
-        return (W_q.astype(np.int32) @ x_q.astype(np.int32)).astype(np.float64) * (gamma * scale_x)
+        return (W_q.astype(np.int32) @ x_q.astype(np.int32)).astype(np.float64) * (gamma_arr * scale_x)
 
-    # Her örnek için dinamik INT8 aktivasyon ölçeklemesi (C runtime ile birebir aynı)
-    outputs = np.empty((X_arr.shape[0], W_q.shape[0]), dtype=np.float64)
-    W_i32 = W_q.astype(np.int32)
-    for idx in range(X_arr.shape[0]):
-        x_q, scale_x = quantize_activation_int8(X_arr[idx])
-        outputs[idx] = (W_i32 @ x_q.astype(np.int32)).astype(np.float64) * (gamma * scale_x)
-    return outputs
+    # Her örnek için dinamik INT8 aktivasyon ölçeklemesi (C runtime ile aynı, vektörize BLAS)
+    max_vals = np.max(np.abs(X_arr), axis=1, keepdims=True) + 1e-8
+    scales_x = max_vals / 127.0
+    X_q = np.clip(np.round(X_arr / scales_x), -127.0, 127.0).astype(np.int8)
+    raw_dots = X_q.astype(np.float64) @ W_q.astype(np.float64).T
+    if gamma_arr.ndim == 0:
+        return raw_dots * (float(gamma_arr) * scales_x)
+    return raw_dots * scales_x * gamma_arr[None, :]
 
 
 def quantize_ternary_gptq(
@@ -234,6 +316,7 @@ def quantize_ternary_gptq(
     block_size: int = 128,
     actorder: bool = False,
     refine_scale: bool = True,
+    per_row: bool = True,
 ) -> QuantizationResult:
     """
     Hessian tabanlı GPTQ hata telafisi ile 1.58-bit ternary ({-1, 0, +1}) kuantalama.
@@ -242,10 +325,12 @@ def quantize_ternary_gptq(
       1. Kalibrasyon aktivasyonlarından H = (2/N) * X^T X + lambda*I Hessian'ını kurar.
       2. actorder=True ise en yüksek Hessian diyagonalli (en kritik) giriş kanallarını
          önce kuantalar.
-      3. Sütun j kuantalanırken oluşan hatayı H^-1 Cholesky faktörü üzerinden kalan
+      3. per_row=True ise her çıkış satırı için ayrı optimal gamma_i ölçeği,
+         per_row=False ise tüm matris için tek skaler gamma ölçeği kullanır.
+      4. Sütun j kuantalanırken oluşan hatayı H^-1 Cholesky faktörü üzerinden kalan
          sütunlara telafi olarak dağıtır (OBQ/GPTQ).
-      4. refine_scale=True ise çıktı yeniden kurulum hatasını ||X W^T - gamma X W_q^T||_F^2
-         kapalı formda minimize eden optimal gamma değerini hesaplar.
+      5. refine_scale=True ise çıktı yeniden kurulum hatasını ||X W^T - X (gamma * W_q)^T||_F^2
+         kapalı formda minimize eden optimal gamma değer(ler)ini hesaplar.
     """
     W_orig = np.asarray(W, dtype=np.float64)
     if W_orig.ndim != 2:
@@ -255,7 +340,10 @@ def quantize_ternary_gptq(
     if float(np.max(np.abs(W_orig))) < 1e-12:
         W_q = np.zeros((out_features, in_features), dtype=np.int8)
         zero_metrics = QuantizationMetrics(1.0, 0.0, 120.0, 1.0)
-        return QuantizationResult(W_q=W_q, gamma=1.0, metrics=zero_metrics)
+        zero_gamma: float | np.ndarray = (
+            np.ones(out_features, dtype=np.float64) if per_row else 1.0
+        )
+        return QuantizationResult(W_q=W_q, gamma=zero_gamma, metrics=zero_metrics)
 
     X_2d: np.ndarray | None = None
     if X_calib is not None:
@@ -287,7 +375,10 @@ def quantize_ternary_gptq(
         inv_perm = None
 
     U = _compute_hessian_inv_cholesky(H, damp_percent=damp_percent)
-    gamma = _optimal_ternary_scale(W_work)
+    if per_row:
+        gamma: float | np.ndarray = _optimal_ternary_scales_per_row(W_work)
+    else:
+        gamma = _optimal_ternary_scale(W_work)
     Q_work = np.zeros_like(W_work, dtype=np.int8)
 
     eff_block = max(1, min(int(block_size), in_features))
@@ -322,10 +413,15 @@ def quantize_ternary_gptq(
     else:
         W_q = Q_work
 
+    y_ref: np.ndarray | None = (X_2d @ W_orig.T) if X_2d is not None else None
+
     # Çıktı yeniden kurulumuna göre kapalı-form optimal gamma ince ayarı
     if refine_scale:
-        if X_2d is not None:
-            y_ref = X_2d @ W_orig.T
+        if per_row:
+            assert isinstance(gamma, np.ndarray)
+            W_q, gamma = _refine_per_row_scales(W_orig, W_q, gamma, X_2d, y_ref=y_ref)
+        elif X_2d is not None:
+            assert y_ref is not None
             y_unit = X_2d @ W_q.astype(np.float64).T
             denom = float(np.sum(y_unit * y_unit))
             if denom > 1e-12:
@@ -341,30 +437,58 @@ def quantize_ternary_gptq(
                     gamma = gamma_opt
 
     if X_2d is not None:
-        y_ref = X_2d @ W_orig.T
+        assert y_ref is not None
         y_approx = _eval_int8_matmul(W_q, gamma, X_2d)
-        metrics = compute_metrics(y_ref, y_approx, W_q)
 
-        # Monotoniklik güvencesi: aşırı kötü koşullu matrislerde RTN+optimal ölçekten
-        # daha kötü bir sonuç üretilmesine asla izin verme
-        W_q_rtn, gamma_rtn = quantize_ternary_absmean(W_orig)
+        # Monotoniklik güvencesi: aşırı kötü koşullu satır/matrislerde RTN+optimal
+        # ölçekten daha kötü bir sonuç üretilmesine asla izin verme
+        W_q_rtn, gamma_rtn = quantize_ternary_absmean(W_orig, per_row=per_row)
         if refine_scale:
-            y_unit_rtn = X_2d @ W_q_rtn.astype(np.float64).T
-            denom_rtn = float(np.sum(y_unit_rtn * y_unit_rtn))
-            if denom_rtn > 1e-12:
-                g_opt_rtn = float(np.sum(y_ref * y_unit_rtn)) / denom_rtn
-                if g_opt_rtn > 1e-12:
-                    gamma_rtn = g_opt_rtn
+            if per_row:
+                assert isinstance(gamma_rtn, np.ndarray)
+                W_q_rtn, gamma_rtn = _refine_per_row_scales(
+                    W_orig, W_q_rtn, gamma_rtn, X_2d, y_ref=y_ref
+                )
+            else:
+                y_unit_rtn = X_2d @ W_q_rtn.astype(np.float64).T
+                denom_rtn = float(np.sum(y_unit_rtn * y_unit_rtn))
+                if denom_rtn > 1e-12:
+                    g_opt_rtn = float(np.sum(y_ref * y_unit_rtn)) / denom_rtn
+                    if g_opt_rtn > 1e-12:
+                        gamma_rtn = g_opt_rtn
         y_rtn = _eval_int8_matmul(W_q_rtn, gamma_rtn, X_2d)
-        rtn_metrics = compute_metrics(y_ref, y_rtn, W_q_rtn)
-        if rtn_metrics.mse < metrics.mse:
-            W_q = W_q_rtn
-            gamma = float(gamma_rtn)
-            metrics = rtn_metrics
-    else:
-        metrics = compute_metrics(W_orig, W_q.astype(np.float64) * gamma, W_q)
 
-    return QuantizationResult(W_q=W_q, gamma=float(gamma), metrics=metrics)
+        if per_row:
+            assert isinstance(gamma, np.ndarray) and isinstance(gamma_rtn, np.ndarray)
+            mse_gptq_rows = np.mean((y_ref - y_approx) ** 2, axis=0)
+            mse_rtn_rows = np.mean((y_ref - y_rtn) ** 2, axis=0)
+            better_rtn = mse_rtn_rows < mse_gptq_rows
+            if np.any(better_rtn):
+                W_q = W_q.copy()
+                gamma = gamma.copy()
+                W_q[better_rtn] = W_q_rtn[better_rtn]
+                gamma[better_rtn] = gamma_rtn[better_rtn]
+                y_approx[:, better_rtn] = y_rtn[:, better_rtn]
+            metrics = compute_metrics(y_ref, y_approx, W_q)
+        else:
+            metrics = compute_metrics(y_ref, y_approx, W_q)
+            rtn_metrics = compute_metrics(y_ref, y_rtn, W_q_rtn)
+            if rtn_metrics.mse < metrics.mse:
+                W_q = W_q_rtn
+                gamma = float(gamma_rtn)
+                metrics = rtn_metrics
+    else:
+        if per_row:
+            assert isinstance(gamma, np.ndarray)
+            approx_w = W_q.astype(np.float64) * gamma[:, None]
+        else:
+            approx_w = W_q.astype(np.float64) * float(gamma)
+        metrics = compute_metrics(W_orig, approx_w, W_q)
+
+    final_gamma: float | np.ndarray = (
+        np.asarray(gamma, dtype=np.float64) if per_row else float(gamma)
+    )
+    return QuantizationResult(W_q=W_q, gamma=final_gamma, metrics=metrics)
 
 
 def rehabilitate_and_quantize_layer(
@@ -376,6 +500,7 @@ def rehabilitate_and_quantize_layer(
     damp_percent: float = 0.05,
     gptq_block_size: int = 128,
     actorder: bool | None = None,
+    per_row: bool = True,
 ) -> RehabilitationResult:
     """
     Nodus Model Rehabilitasyon ve 1.58-bit Kuantalama Hattı:
@@ -385,7 +510,7 @@ def rehabilitate_and_quantize_layer(
       3. Aykırı değerleri (outliers) tüm kanallara yaymak için blok-diyagonal
          Hadamard rotasyonu (FWHT) uygular.
       4. Hessian tabanlı GPTQ hata telafisi + kapalı-form ölçek ince ayarıyla
-         1.58-bit ternary ({-1, 0, +1}) ağırlıkları üretir.
+         (per-row veya per-tensor) 1.58-bit ternary ({-1, 0, +1}) ağırlıkları üretir.
       5. Başlangıç RTN skoru ile rehabilite edilmiş Nodus skorunu raporlar.
     """
     W_f = np.asarray(W, dtype=np.float64)
@@ -399,13 +524,13 @@ def rehabilitate_and_quantize_layer(
         X_2d = X_arr[None, :] if X_arr.ndim == 1 else X_arr
 
     # 1. Temel (Naive RTN AbsMean) karşılaştırma ölçümü
-    W_q_rtn, gamma_rtn = quantize_ternary_absmean(W_f)
+    W_q_rtn, gamma_rtn = quantize_ternary_absmean(W_f, per_row=False)
     if X_2d is not None:
         y_ref = X_2d @ W_f.T
         y_rtn = _eval_int8_matmul(W_q_rtn, gamma_rtn, X_2d)
         baseline_metrics = compute_metrics(y_ref, y_rtn, W_q_rtn)
     else:
-        baseline_metrics = compute_metrics(W_f, W_q_rtn.astype(np.float64) * gamma_rtn, W_q_rtn)
+        baseline_metrics = compute_metrics(W_f, W_q_rtn.astype(np.float64) * float(gamma_rtn), W_q_rtn)
 
     # 2. Opsiyonel SmoothQuant kanal dengelemesi
     W_stage = W_f
@@ -444,6 +569,7 @@ def rehabilitate_and_quantize_layer(
         block_size=gptq_block_size,
         actorder=use_actorder,
         refine_scale=True,
+        per_row=per_row,
     )
 
     return RehabilitationResult(

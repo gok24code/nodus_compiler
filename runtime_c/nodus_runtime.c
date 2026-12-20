@@ -33,7 +33,7 @@ int nodus_init(NodusModel* model, const uint8_t* flash_base_ptr) {
     if (hdr->magic_number != NODUS_MAGIC_NUMBER) {
         return NODUS_ERR_MAGIC;
     }
-    if (hdr->version != NODUS_FORMAT_VERSION) {
+    if (hdr->version != NODUS_FORMAT_VERSION && hdr->version != NODUS_FORMAT_VERSION_V2) {
         return NODUS_ERR_VERSION;
     }
 
@@ -44,12 +44,16 @@ int nodus_init(NodusModel* model, const uint8_t* flash_base_ptr) {
 
     if (hdr->layer_desc_offset != 0u) {
         model->layer_descs = (const NodusLayerDesc*)(flash_base_ptr + hdr->layer_desc_offset);
+    } else if (hdr->version == NODUS_FORMAT_VERSION_V2) {
+        return NODUS_ERR_INVALID;
     } else {
         model->layer_descs = NULL;
     }
 
     if (hdr->weights_offset != 0u) {
         model->packed_weights = flash_base_ptr + hdr->weights_offset;
+    } else if (hdr->version == NODUS_FORMAT_VERSION_V2) {
+        return NODUS_ERR_INVALID;
     } else {
         model->packed_weights = flash_base_ptr + sizeof(NodusHeader) + scale_table_bytes;
     }
@@ -184,6 +188,61 @@ float nodus_quantize_activation_int8(int8_t* x_q, const float* x, int n) {
     return scale_x;
 }
 
+static int32_t nodus_dot_row_158(const int8_t* x_q, const uint8_t* w_row, int in_features) {
+    int32_t acc = 0;
+    int j = 0;
+    int b = 0;
+
+    /* 4'erli paketlenmiş baytlar için çarpma olmadan toplama/çıkarma */
+    for (; j + 4 <= in_features; j += 4, ++b) {
+        uint8_t packed = w_row[b];
+        uint8_t w0 = packed & 0x03u;
+        uint8_t w1 = (packed >> 2) & 0x03u;
+        uint8_t w2 = (packed >> 4) & 0x03u;
+        uint8_t w3 = (packed >> 6) & 0x03u;
+
+        if (w0 == 1u) {
+            acc += (int32_t)x_q[j];
+        } else if (w0 == 2u) {
+            acc -= (int32_t)x_q[j];
+        }
+
+        if (w1 == 1u) {
+            acc += (int32_t)x_q[j + 1];
+        } else if (w1 == 2u) {
+            acc -= (int32_t)x_q[j + 1];
+        }
+
+        if (w2 == 1u) {
+            acc += (int32_t)x_q[j + 2];
+        } else if (w2 == 2u) {
+            acc -= (int32_t)x_q[j + 2];
+        }
+
+        if (w3 == 1u) {
+            acc += (int32_t)x_q[j + 3];
+        } else if (w3 == 2u) {
+            acc -= (int32_t)x_q[j + 3];
+        }
+    }
+
+    /* in_features 4'ün katı değilse kalan son 1-3 ağırlığı güvenli biçimde işle */
+    if (j < in_features) {
+        uint8_t packed = w_row[b];
+        int shift = 0;
+        for (; j < in_features; ++j, shift += 2) {
+            uint8_t w = (uint8_t)((packed >> shift) & 0x03u);
+            if (w == 1u) {
+                acc += (int32_t)x_q[j];
+            } else if (w == 2u) {
+                acc -= (int32_t)x_q[j];
+            }
+        }
+    }
+
+    return acc;
+}
+
 void nodus_matmul_158(float* out, const int8_t* x_q, const uint8_t* w_packed,
                       int in_features, int out_features, float gamma, float scale_x) {
     const int row_bytes = (in_features + 3) >> 2;
@@ -197,57 +256,26 @@ void nodus_matmul_158(float* out, const int8_t* x_q, const uint8_t* w_packed,
 
     for (i = 0; i < out_features; ++i) {
         const uint8_t* w_row = w_packed + ((size_t)i * (size_t)row_bytes);
-        int32_t acc = 0;
-        int j = 0;
-        int b = 0;
+        int32_t acc = nodus_dot_row_158(x_q, w_row, in_features);
+        out[i] = (float)acc * combined_scale;
+    }
+}
 
-        /* 4'erli paketlenmiş baytlar için çarpma olmadan toplama/çıkarma */
-        for (; j + 4 <= in_features; j += 4, ++b) {
-            uint8_t packed = w_row[b];
-            uint8_t w0 = packed & 0x03u;
-            uint8_t w1 = (packed >> 2) & 0x03u;
-            uint8_t w2 = (packed >> 4) & 0x03u;
-            uint8_t w3 = (packed >> 6) & 0x03u;
+void nodus_matmul_158_per_row(float* out, const int8_t* x_q, const uint8_t* w_packed,
+                              int in_features, int out_features,
+                              const float* row_gammas, float scale_x) {
+    const int row_bytes = (in_features + 3) >> 2;
+    int i;
 
-            if (w0 == 1u) {
-                acc += (int32_t)x_q[j];
-            } else if (w0 == 2u) {
-                acc -= (int32_t)x_q[j];
-            }
+    if (out == NULL || x_q == NULL || w_packed == NULL || row_gammas == NULL ||
+        in_features <= 0 || out_features <= 0) {
+        return;
+    }
 
-            if (w1 == 1u) {
-                acc += (int32_t)x_q[j + 1];
-            } else if (w1 == 2u) {
-                acc -= (int32_t)x_q[j + 1];
-            }
-
-            if (w2 == 1u) {
-                acc += (int32_t)x_q[j + 2];
-            } else if (w2 == 2u) {
-                acc -= (int32_t)x_q[j + 2];
-            }
-
-            if (w3 == 1u) {
-                acc += (int32_t)x_q[j + 3];
-            } else if (w3 == 2u) {
-                acc -= (int32_t)x_q[j + 3];
-            }
-        }
-
-        /* in_features 4'ün katı değilse kalan son 1-3 ağırlığı güvenli biçimde işle */
-        if (j < in_features) {
-            uint8_t packed = w_row[b];
-            int shift = 0;
-            for (; j < in_features; ++j, shift += 2) {
-                uint8_t w = (uint8_t)((packed >> shift) & 0x03u);
-                if (w == 1u) {
-                    acc += (int32_t)x_q[j];
-                } else if (w == 2u) {
-                    acc -= (int32_t)x_q[j];
-                }
-            }
-        }
-
+    for (i = 0; i < out_features; ++i) {
+        const uint8_t* w_row = w_packed + ((size_t)i * (size_t)row_bytes);
+        int32_t acc = nodus_dot_row_158(x_q, w_row, in_features);
+        float combined_scale = row_gammas[i] * scale_x;
         out[i] = (float)acc * combined_scale;
     }
 }
@@ -259,7 +287,6 @@ int nodus_layer_forward(const NodusModel* model, uint32_t layer_idx,
     const uint8_t* w_ptr;
     int in_features;
     int out_features;
-    float gamma;
     float scale_x;
     int i;
 
@@ -275,7 +302,6 @@ int nodus_layer_forward(const NodusModel* model, uint32_t layer_idx,
     desc = &model->layer_descs[layer_idx];
     in_features = (int)desc->in_features;
     out_features = (int)desc->out_features;
-    gamma = model->scale_table[layer_idx];
     w_ptr = model->packed_weights + desc->weight_offset;
 
     for (i = 0; i < in_features; ++i) {
@@ -290,7 +316,23 @@ int nodus_layer_forward(const NodusModel* model, uint32_t layer_idx,
     }
 
     scale_x = nodus_quantize_activation_int8(scratch_i8, scratch_f32, in_features);
-    nodus_matmul_158(out, scratch_i8, w_ptr, in_features, out_features, gamma, scale_x);
+
+    if (model->header->version == NODUS_FORMAT_VERSION_V2) {
+        size_t scale_offset = 0u;
+        uint32_t k;
+        for (k = 0u; k < layer_idx; ++k) {
+            scale_offset += (size_t)model->layer_descs[k].out_features;
+        }
+        nodus_matmul_158_per_row(
+            out, scratch_i8, w_ptr, in_features, out_features,
+            model->scale_table + scale_offset, scale_x
+        );
+    } else {
+        nodus_matmul_158(
+            out, scratch_i8, w_ptr, in_features, out_features,
+            model->scale_table[layer_idx], scale_x
+        );
+    }
 
     return NODUS_OK;
 }
