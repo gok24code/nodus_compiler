@@ -30,6 +30,8 @@ class CompileConfig:
     gptq_block_size: int = 128
     actorder: bool | None = None
     per_row_scales: bool = True
+    group_size: int | None = None
+    salient_ratio: float = 0.0
     verify_bit_accurate: bool = True
     symbol_prefix: str = "nodus"
     keep_token_ids: list[int] | None = None
@@ -100,7 +102,7 @@ def compile_model_ir(
 
     rng = np.random.default_rng(cfg.seed)
     fp32_weight_bytes = 0
-    fp32_originals: list[tuple[np.ndarray, np.ndarray]] = []
+    fp32_originals: list[tuple[np.ndarray, np.ndarray | None, np.ndarray]] = []
     layer_reports: list[dict] = []
 
     running_acts: np.ndarray | None = None
@@ -131,16 +133,22 @@ def compile_model_ir(
             gptq_block_size=cfg.gptq_block_size,
             actorder=cfg.actorder,
             per_row=cfg.per_row_scales,
+            group_size=cfg.group_size,
+            salient_ratio=cfg.salient_ratio,
         )
 
+        layer.salient_indices = rehab.salient_indices
+        layer.residual_weights = rehab.W_q2
+        layer.residual_scales = rehab.gamma2
         layer.weight.data = rehab.W_q
         layer.weight.scale = (
             np.asarray(rehab.gamma, dtype=np.float32)
-            if cfg.per_row_scales
+            if (cfg.per_row_scales or rehab.group_size > 0)
             else float(rehab.gamma)
         )
         layer.weight.dtype = "ternary_158"
         layer.hadamard_block_size = int(rehab.hadamard_block_size)
+        layer.group_size = int(rehab.group_size)
         layer.smooth_scales = rehab.smooth_scales
         layer.metrics = {
             "baseline_cosine": rehab.baseline_metrics.cosine_similarity,
@@ -148,22 +156,33 @@ def compile_model_ir(
             "baseline_snr_db": rehab.baseline_metrics.snr_db,
             "rehabilitated_snr_db": rehab.rehabilitated_metrics.snr_db,
             "sparsity": rehab.rehabilitated_metrics.sparsity,
+            "group_size": float(rehab.group_size),
+            "salient_ratio": float(rehab.salient_ratio),
         }
 
+        bias_arr = np.asarray(layer.bias.data, dtype=np.float64) if layer.bias is not None else None
         probe_x = X_calib[: min(16, X_calib.shape[0])] if X_calib is not None else rng.standard_normal((8, layer.in_features))
-        fp32_originals.append((W_fp32, probe_x))
+        fp32_originals.append((W_fp32, bias_arr, probe_x))
 
         # Sıralı katmanlarda bir sonraki katman için aktivasyonları ilerlet
         if running_acts is not None and running_acts.shape[1] == layer.in_features:
             running_acts = running_acts @ W_fp32.T
+            if bias_arr is not None:
+                running_acts = running_acts + bias_arr
 
         gamma_arr = np.asarray(rehab.gamma, dtype=np.float64)
+        scale_mode = (
+            "per_group"
+            if rehab.group_size > 0
+            else ("per_row" if cfg.per_row_scales else "per_tensor")
+        )
         layer_entry: dict = {
             "layer_id": layer.layer_id,
             "name": layer.weight.name,
             "shape": [layer.out_features, layer.in_features],
             "gamma": float(np.mean(gamma_arr)) if gamma_arr.ndim > 0 else float(gamma_arr),
-            "scale_mode": "per_row" if cfg.per_row_scales else "per_tensor",
+            "scale_mode": scale_mode,
+            "group_size": int(rehab.group_size),
             "hadamard_block_size": int(rehab.hadamard_block_size),
             "baseline_cosine": rehab.baseline_metrics.cosine_similarity,
             "rehabilitated_cosine": rehab.rehabilitated_metrics.cosine_similarity,
@@ -196,8 +215,10 @@ def compile_model_ir(
     if cfg.verify_bit_accurate:
         sim = NodusSimulator.from_file(nodus_bin_path)
         sim_cosines: list[float] = []
-        for idx, (W_fp32, probe_x) in enumerate(fp32_originals):
+        for idx, (W_fp32, bias_arr, probe_x) in enumerate(fp32_originals):
             y_refs = probe_x @ W_fp32.T
+            if bias_arr is not None:
+                y_refs = y_refs + bias_arr
             y_sims = np.stack([sim.forward_layer(idx, row) for row in probe_x], axis=0)
             cos = evaluate_cosine_similarity(y_refs, y_sims)
             layer_reports[idx]["sim_cosine"] = cos
@@ -271,6 +292,8 @@ def main(argv: list[str] | None = None) -> int:
         default="per-row",
         help="Ağırlık ölçekleme granülaritesi (per-row = satır başına, per-tensor = katman başına)",
     )
+    parser.add_argument("--group-size", type=int, default=None, help="Grup başına ölçek boyutu (v3)")
+    parser.add_argument("--salient-ratio", type=float, default=0.0, help="2. artık düzlem salient sütun oranı")
     parser.add_argument("--calibration", default=None, help="Kalibrasyon aktivasyonları (.npy)")
     parser.add_argument("--prefix", default="nodus", help="Üretilen C sembol öneki")
     parser.add_argument("--no-verify", action="store_true", help="Bit-accurate simülasyonu atla")
@@ -284,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
         max_sram_bytes=args.sram,
         hadamard_block_size=args.hadamard_block,
         per_row_scales=(args.scale_mode == "per-row"),
+        group_size=args.group_size,
+        salient_ratio=args.salient_ratio,
         verify_bit_accurate=not args.no_verify,
         symbol_prefix=args.prefix,
     )

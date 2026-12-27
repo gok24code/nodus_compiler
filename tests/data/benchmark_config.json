@@ -1,0 +1,17 @@
+{
+  "models": [
+    "HuggingFaceTB/SmolLM2-135M",
+    "HuggingFaceTB/SmolLM2-360M",
+    "Qwen/Qwen2.5-0.5B"
+  ],
+  "group_size": 64,
+  "calib_seqs": 16,
+  "calib_len": 128,
+  "eval_seqs": 12,
+  "eval_len": 128,
+  "sample_prompts": [
+    "The capital of France is Paris, and the capital of Japan is",
+    "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+    "Neural network quantization compresses model weights so embedded devices can"
+  ]
+}

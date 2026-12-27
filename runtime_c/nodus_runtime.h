@@ -7,6 +7,11 @@
 #define NODUS_MAGIC_NUMBER      0x4E4F4455u /* "NODU" */
 #define NODUS_FORMAT_VERSION    1u          /* v1: per-tensor (katman başına 1 ölçek) */
 #define NODUS_FORMAT_VERSION_V2 2u          /* v2: per-row (satır başına 1 ölçek) */
+#define NODUS_FORMAT_VERSION_V4 4u /* v4: optional sparse residual plane */
+#define NODUS_FORMAT_VERSION_V3 3u          /* v3: per-group + opsiyonel bias + transformer çekirdeği */
+
+#define NODUS_V3_HBLOCK_MASK    0x0000FFFFu
+#define NODUS_V3_FLAG_HAS_BIAS  (1u << 16)
 
 #define NODUS_OK              0
 #define NODUS_ERR_NULL       -1
@@ -58,6 +63,10 @@ typedef struct {
     const float*          scale_table;
     const NodusLayerDesc* layer_descs;
     const uint8_t*        packed_weights;
+    const float*          bias_table;
+    uint32_t              group_size;
+    const uint8_t*        residual_table;
+    const uint8_t*        smooth_offsets;
 } NodusModel;
 
 int   nodus_init(NodusModel* model, const uint8_t* flash_base_ptr);
@@ -70,6 +79,21 @@ void  nodus_matmul_158(float* out, const int8_t* x_q, const uint8_t* w_packed,
 void  nodus_matmul_158_per_row(float* out, const int8_t* x_q, const uint8_t* w_packed,
                                int in_features, int out_features,
                                const float* row_gammas, float scale_x);
+void  nodus_matmul_158_grouped(float* out, const int8_t* x_q, const uint8_t* w_packed,
+                               int in_features, int out_features, int group_size,
+                               const float* group_gammas, float scale_x);
+void  nodus_add_bias_f32(float* out, const float* bias, int n);
+void  nodus_rmsnorm_f32(float* out, const float* x, const float* weight, int n, float eps);
+void  nodus_residual_add_f32(float* out, const float* a, const float* b, int n);
+void  nodus_silu_mul_f32(float* out, const float* gate, const float* up, int n);
+void  nodus_rope_f32(float* vec, int n_heads, int head_dim, int pos, float theta_base);
+void  nodus_softmax_f32(float* x, int n);
+int   nodus_attention_gqa_f32(float* out, const float* q,
+                              float* k_cache, float* v_cache,
+                              int n_heads, int n_kv_heads, int head_dim,
+                              int pos, int max_seq_len,
+                              const float* k_cur, const float* v_cur,
+                              float* scores_scratch);
 int   nodus_layer_forward(const NodusModel* model, uint32_t layer_idx,
                           float* out, const float* in,
                           float* scratch_f32, int8_t* scratch_i8);

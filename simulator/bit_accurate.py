@@ -8,9 +8,13 @@ import numpy as np
 from backend.bit_packer import (
     FORMAT_VERSION,
     FORMAT_VERSION_PER_ROW,
+    FORMAT_VERSION_V3,
+    FORMAT_VERSION_V4,
+    RESIDUAL_DESC_STRUCT,
     HEADER_STRUCT,
     LAYER_DESC_STRUCT,
     MAGIC_NUMBER,
+    RESERVED_V3_STRUCT,
     SUPPORTED_FORMAT_VERSIONS,
 )
 
@@ -23,6 +27,12 @@ class NodusLayerBinary:
     gamma: float | np.ndarray
     hadamard_block_size: int
     packed_weights: np.ndarray  # (out_features, row_bytes) uint8
+    bias: np.ndarray | None = None
+    group_size: int = 0
+    salient_indices: np.ndarray | None = None
+    residual_weights: np.ndarray | None = None
+    residual_scales: np.ndarray | None = None
+    smooth_scales: np.ndarray | None = None
 
 
 @dataclass
@@ -37,6 +47,7 @@ class NodusBinaryModel:
     seq_len: int
     hadamard_block_size: int
     layers: list[NodusLayerBinary]
+    group_size: int = 0
 
 
 def unpack_byte(byte_val: int) -> tuple[int, int, int, int]:
@@ -243,6 +254,115 @@ def matmul_158_reference(
     return out
 
 
+def matmul_158_grouped_reference(
+    packed_weights: np.ndarray,
+    x_q: np.ndarray,
+    gamma: float | np.ndarray,
+    scale_x: float,
+    group_size: int,
+    in_features: int | None = None,
+    out_features: int | None = None,
+) -> np.ndarray:
+    """
+    C99 donanım motorundaki nodus_matmul_158_grouped ile IEEE-754 float32 sırasıyla
+    bit-düzeyinde eşdeğer grup-ölçekli 1.58-bit matmul referansı.
+    """
+    x_arr = np.asarray(x_q, dtype=np.int8).reshape(-1)
+    if in_features is None:
+        in_features = int(x_arr.size)
+    gamma_arr = np.asarray(gamma, dtype=np.float32)
+
+    if group_size <= 0 or group_size >= in_features or gamma_arr.ndim < 2:
+        return matmul_158_reference(
+            packed_weights=packed_weights,
+            x_q=x_arr,
+            gamma=gamma_arr.reshape(-1) if gamma_arr.ndim == 2 and gamma_arr.shape[1] == 1 else gamma_arr,
+            scale_x=scale_x,
+            in_features=in_features,
+            out_features=out_features,
+        )
+
+    row_bytes = (in_features + 3) // 4
+    w_arr = np.asarray(packed_weights, dtype=np.uint8)
+    if w_arr.ndim == 2:
+        if out_features is None:
+            out_features = int(w_arr.shape[0])
+        w_2d = w_arr
+    else:
+        if out_features is None:
+            out_features = w_arr.size // row_bytes
+        w_2d = w_arr[: out_features * row_bytes].reshape(out_features, row_bytes)
+
+    n_groups = (in_features + group_size - 1) // group_size
+    if gamma_arr.shape != (out_features, n_groups):
+        raise ValueError(
+            f"group gamma şekli {gamma_arr.shape} != beklenen ({out_features}, {n_groups})"
+        )
+
+    W_int8 = unpack_ternary_matrix(w_2d, out_features, in_features).astype(np.int32)
+    x_i32 = x_arr.astype(np.int32)
+    sx_f32 = np.float32(scale_x)
+    out = np.zeros(out_features, dtype=np.float32)
+
+    # C99 nodus_matmul_158_grouped ile aynı float32 grup toplama sırası
+    group_accs = np.zeros((out_features, n_groups), dtype=np.int32)
+    for g in range(n_groups):
+        c0 = g * group_size
+        c1 = min(c0 + group_size, in_features)
+        group_accs[:, g] = W_int8[:, c0:c1] @ x_i32[c0:c1]
+
+    for i in range(out_features):
+        s_val = np.float32(0.0)
+        for g in range(n_groups):
+            prod = np.float32(np.float32(int(group_accs[i, g])) * gamma_arr[i, g])
+            s_val = np.float32(s_val + prod)
+        out[i] = np.float32(s_val * sx_f32)
+
+    return out
+
+
+def rmsnorm_f32_hw(x: np.ndarray, weight: np.ndarray | None = None, eps: float = 1e-6) -> np.ndarray:
+    """C99 nodus_rmsnorm_f32 eşdeğeri."""
+    x_f = np.asarray(x, dtype=np.float32)
+    ss = np.mean(x_f * x_f, axis=-1, keepdims=True, dtype=np.float32)
+    inv_rms = (np.float32(1.0) / np.sqrt(ss + np.float32(eps))).astype(np.float32)
+    y = (x_f * inv_rms).astype(np.float32)
+    if weight is not None:
+        y = (y * np.asarray(weight, dtype=np.float32)).astype(np.float32)
+    return y
+
+
+def silu_mul_f32_hw(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
+    """C99 nodus_silu_mul_f32 eşdeğeri (SwiGLU)."""
+    g = np.asarray(gate, dtype=np.float32)
+    u = np.asarray(up, dtype=np.float32)
+    sig = (np.float32(1.0) / (np.float32(1.0) + np.exp(-g))).astype(np.float32)
+    return ((g * sig) * u).astype(np.float32)
+
+
+def rope_f32_hw(vec: np.ndarray, n_heads: int, head_dim: int, pos: int, theta_base: float = 10000.0) -> np.ndarray:
+    """C99 nodus_rope_f32 eşdeğeri (half-split rotary embeddings)."""
+    out = np.asarray(vec, dtype=np.float32).copy().reshape(n_heads, head_dim)
+    half = head_dim // 2
+    d_idx = np.arange(half, dtype=np.float32)
+    inv_freq = (float(theta_base) ** (-(2.0 * d_idx) / float(head_dim))).astype(np.float32)
+    angles = (np.float32(pos) * inv_freq).astype(np.float32)
+    cos_a = np.cos(angles).astype(np.float32)
+    sin_a = np.sin(angles).astype(np.float32)
+    x0 = out[:, :half].copy()
+    x1 = out[:, half:].copy()
+    out[:, :half] = (x0 * cos_a - x1 * sin_a).astype(np.float32)
+    out[:, half:] = (x1 * cos_a + x0 * sin_a).astype(np.float32)
+    return out
+
+
+def softmax_f32_hw(x: np.ndarray) -> np.ndarray:
+    """C99 nodus_softmax_f32 eşdeğeri."""
+    xf = np.asarray(x, dtype=np.float32)
+    ex = np.exp(xf - np.max(xf, axis=-1, keepdims=True)).astype(np.float32)
+    return (ex / np.sum(ex, axis=-1, keepdims=True, dtype=np.float32)).astype(np.float32)
+
+
 def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
     """
     Diskteki .nodus ikili dosyasını okuyup doğrular ve NodusBinaryModel döndürür.
@@ -282,7 +402,23 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
             )
         )
 
-    if version == FORMAT_VERSION_PER_ROW:
+    group_size_v3 = 0
+    bias_offset = 0
+    residual_offset = 0
+    smooth_offset = 0
+    if version in (FORMAT_VERSION_V3, FORMAT_VERSION_V4):
+        group_size_v3, bias_offset, residual_offset, smooth_offset, _ = RESERVED_V3_STRUCT.unpack_from(_reserved, 0)
+        total_scales = 0
+        for in_f, out_f, _, _ in raw_descs:
+            n_grp = ((int(in_f) + group_size_v3 - 1) // group_size_v3) if group_size_v3 > 0 else 1
+            total_scales += int(out_f) * n_grp
+        expected_scale_bytes = total_scales * 4
+        if HEADER_STRUCT.size + expected_scale_bytes > layer_desc_offset:
+            raise ValueError("v3 ölçek tablosu layer_desc_offset sınırını aşıyor.")
+        all_scales = np.frombuffer(
+            raw, dtype="<f4", count=total_scales, offset=HEADER_STRUCT.size
+        )
+    elif version == FORMAT_VERSION_PER_ROW:
         total_scales = sum(int(d[1]) for d in raw_descs)
         expected_scale_bytes = total_scales * 4
         if HEADER_STRUCT.size + expected_scale_bytes > layer_desc_offset:
@@ -297,6 +433,7 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
 
     layers: list[NodusLayerBinary] = []
     scale_cursor = 0
+    bias_cursor = int(bias_offset)
     for idx, (in_f, out_f, w_off, h_blk) in enumerate(raw_descs):
         row_bytes = (in_f + 3) // 4
         n_bytes = out_f * row_bytes
@@ -305,19 +442,76 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
         if end > len(raw):
             raise ValueError(f"Katman {idx} ağırlık bloğu dosya sonunu aşıyor.")
         packed = np.frombuffer(raw[start:end], dtype=np.uint8).reshape(out_f, row_bytes).copy()
-        if version == FORMAT_VERSION_PER_ROW:
-            layer_gamma: float | np.ndarray = all_scales[scale_cursor : scale_cursor + out_f].astype(np.float32).copy()
+
+        layer_bias: np.ndarray | None = None
+        if version in (FORMAT_VERSION_V3, FORMAT_VERSION_V4):
+            h_clean = int(h_blk & 0xFFFF)
+            has_bias = (int(h_blk) & (1 << 16)) != 0
+            n_grp = ((int(in_f) + group_size_v3 - 1) // group_size_v3) if group_size_v3 > 0 else 1
+            count = int(out_f) * n_grp
+            layer_slice = all_scales[scale_cursor : scale_cursor + count].astype(np.float32).copy()
+            scale_cursor += count
+            if n_grp > 1:
+                layer_gamma: float | np.ndarray = layer_slice.reshape(int(out_f), n_grp)
+            else:
+                layer_gamma = layer_slice
+            if has_bias and bias_offset != 0:
+                b_bytes = int(out_f) * 4
+                if bias_cursor + b_bytes > weights_offset:
+                    raise ValueError(f"Katman {idx} bias tablosu weights_offset sınırını aşıyor.")
+                layer_bias = np.frombuffer(raw, dtype="<f4", count=int(out_f), offset=bias_cursor).copy()
+                bias_cursor += b_bytes
+            layer_group_size = int(group_size_v3)
+        elif version == FORMAT_VERSION_PER_ROW:
+            h_clean = int(h_blk)
+            layer_gamma = all_scales[scale_cursor : scale_cursor + out_f].astype(np.float32).copy()
             scale_cursor += out_f
+            layer_group_size = 0
         else:
+            h_clean = int(h_blk)
             layer_gamma = float(all_scales[idx])
+            layer_group_size = 0
+
+        smooth_scales = None
+        if version == FORMAT_VERSION_V4 and smooth_offset:
+            if smooth_offset % 4 or smooth_offset + n_layers * 4 > weights_offset:
+                raise ValueError("Invalid SmoothQuant table.")
+            off = int.from_bytes(raw[smooth_offset + idx * 4:smooth_offset + idx * 4 + 4], "little")
+            if off:
+                if off % 4 or off < smooth_offset + n_layers * 4 or off + in_f * 4 > weights_offset:
+                    raise ValueError("Invalid SmoothQuant scales.")
+                smooth_scales = np.frombuffer(raw, dtype="<f4", count=in_f, offset=off).copy()
+                if not np.all(np.isfinite(smooth_scales)) or np.any(smooth_scales <= 0):
+                    raise ValueError("Invalid SmoothQuant scale values.")
+        indices = residual_weights = residual_scales = None
+        if version == FORMAT_VERSION_V4:
+            if residual_offset < layer_desc_offset + n_layers * LAYER_DESC_STRUCT.size or residual_offset + n_layers * RESIDUAL_DESC_STRUCT.size > weights_offset:
+                raise ValueError("Invalid residual table offset.")
+            k, idx_off, scale_off, weight_off = RESIDUAL_DESC_STRUCT.unpack_from(raw, residual_offset + idx * RESIDUAL_DESC_STRUCT.size)
+            if k:
+                row_bytes2 = (k + 3) // 4
+                if k > in_f or idx_off % 4 or scale_off % 4 or idx_off < residual_offset + n_layers * RESIDUAL_DESC_STRUCT.size or idx_off + k * 4 > scale_off or scale_off + out_f * 4 > weight_off or weight_off + out_f * row_bytes2 > weights_offset:
+                    raise ValueError("Invalid residual data range.")
+                indices = np.frombuffer(raw, dtype="<u4", count=k, offset=idx_off).copy()
+                if np.any(indices >= in_f) or np.any(indices[1:] <= indices[:-1]):
+                    raise ValueError("Invalid residual indices.")
+                residual_scales = np.frombuffer(raw, dtype="<f4", count=out_f, offset=scale_off).copy()
+                residual_weights = np.frombuffer(raw, dtype=np.uint8, count=out_f * row_bytes2, offset=weight_off).reshape(out_f, row_bytes2).copy()
+
         layers.append(
             NodusLayerBinary(
                 layer_id=idx,
                 in_features=int(in_f),
                 out_features=int(out_f),
                 gamma=layer_gamma,
-                hadamard_block_size=int(h_blk),
+                hadamard_block_size=h_clean,
                 packed_weights=packed,
+                bias=layer_bias,
+                group_size=layer_group_size,
+                salient_indices=indices,
+                residual_weights=residual_weights,
+                residual_scales=residual_scales,
+                smooth_scales=smooth_scales,
             )
         )
 
@@ -332,6 +526,7 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
         seq_len=int(seq_len),
         hadamard_block_size=int(hadamard_block_size),
         layers=layers,
+        group_size=int(group_size_v3),
     )
 
 
@@ -354,17 +549,38 @@ class NodusSimulator:
             raise ValueError(
                 f"Katman {layer_idx} giriş boyutu uyuşmuyor: alınan {x_f32.size}, beklenen {layer.in_features}"
             )
+        if layer.smooth_scales is not None:
+            x_f32 = (x_f32 / layer.smooth_scales).astype(np.float32)
         if layer.hadamard_block_size > 1:
             x_f32 = fwht_f32_hw(x_f32, layer.hadamard_block_size)
         x_q, scale_x = quantize_activation_int8_hw(x_f32)
-        return matmul_158_reference(
-            packed_weights=layer.packed_weights,
-            x_q=x_q,
-            gamma=layer.gamma,
-            scale_x=scale_x,
-            in_features=layer.in_features,
-            out_features=layer.out_features,
-        )
+        if layer.group_size > 0 and isinstance(layer.gamma, np.ndarray) and layer.gamma.ndim == 2:
+            out = matmul_158_grouped_reference(
+                packed_weights=layer.packed_weights,
+                x_q=x_q,
+                gamma=layer.gamma,
+                scale_x=scale_x,
+                group_size=layer.group_size,
+                in_features=layer.in_features,
+                out_features=layer.out_features,
+            )
+        else:
+            out = matmul_158_reference(
+                packed_weights=layer.packed_weights,
+                x_q=x_q,
+                gamma=layer.gamma,
+                scale_x=scale_x,
+                in_features=layer.in_features,
+                out_features=layer.out_features,
+            )
+        if layer.salient_indices is not None:
+            x2, scale2 = quantize_activation_int8_hw(x_f32[layer.salient_indices])
+            residual = matmul_158_reference(layer.residual_weights, x2, layer.residual_scales, scale2,
+                                             in_features=layer.salient_indices.size, out_features=layer.out_features)
+            out = (out + residual).astype(np.float32)
+        if layer.bias is not None:
+            out = (out + layer.bias).astype(np.float32)
+        return out
 
     def forward_sequential(self, x: np.ndarray) -> np.ndarray:
         """Tüm doğrusal katmanları sırayla işletir (test ve doğrulama için)."""

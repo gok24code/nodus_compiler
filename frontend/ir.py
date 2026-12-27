@@ -18,9 +18,13 @@ class LayerIR:
     in_features: int
     out_features: int
     hadamard_block_size: int = 0
+    group_size: int = 0
     bias: TensorIR | None = None
     smooth_scales: np.ndarray | None = None
     metrics: dict[str, float] = field(default_factory=dict)
+    salient_indices: np.ndarray | None = None
+    residual_weights: np.ndarray | None = None
+    residual_scales: np.ndarray | None = None
 
 
 @dataclass

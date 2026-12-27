@@ -1,0 +1,1150 @@
+{
+  "generated_at_utc": "2026-12-26T04:05:43.936509+00:00",
+  "environment": {
+    "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "python": "3.14.5",
+    "torch": "2.15.0",
+    "numpy": "2.5.5",
+    "cpu_threads": 4
+  },
+  "tinyml": {
+    "task": "6-Class Non-Linear IMU Sensor Waveform + Impulse Classification (64->128->128->6, QAT-Free)",
+    "fp32_accuracy_pct": 100.0,
+    "variants": [
+      {
+        "method": "FP32",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 1.0,
+        "weight_bytes_kb": 100.35,
+        "eff_bits": 32.331
+      },
+      {
+        "method": "W8A8 RTN",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.99999,
+        "weight_bytes_kb": 26.62,
+        "eff_bits": 8.662
+      },
+      {
+        "method": "W4A8 RTN (g=32)",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.99951,
+        "weight_bytes_kb": 16.38,
+        "eff_bits": 5.331
+      },
+      {
+        "method": "Naive 1.58b RTN",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.97124,
+        "weight_bytes_kb": 7.17,
+        "eff_bits": 2.335
+      },
+      {
+        "method": "Nodus Legacy v2 (No Bias/Noise)",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.9603,
+        "weight_bytes_kb": 7.17,
+        "eff_bits": 2.331
+      },
+      {
+        "method": "Nodus v3 (g=32 + Bias + Calib)",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.9868,
+        "weight_bytes_kb": 10.24,
+        "eff_bits": 3.331
+      },
+      {
+        "method": "Nodus Salient+ (g=32 + 10%)",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.98858,
+        "weight_bytes_kb": 12.29,
+        "eff_bits": 3.932
+      }
+    ],
+    "c99_deployment": {
+      "nodus_version": 3,
+      "group_size": 32,
+      "fp32_bytes": 101376,
+      "nodus_bytes": 10688,
+      "compression_ratio": 9.49,
+      "sram_arena_bytes": 1112,
+      "c99_accuracy_pct": 100.0,
+      "python_sim_accuracy_pct": 100.0,
+      "c99_vs_python_max_diff": 9.5367431640625e-07,
+      "n_test_samples": 500,
+      "c99_total_ms": 20.413,
+      "c99_us_per_inference": 40.83
+    }
+  },
+  "llms": [
+    {
+      "architecture": {
+        "model_id": "HuggingFaceTB/SmolLM2-135M",
+        "architectures": [
+          "LlamaForCausalLM"
+        ],
+        "hidden_size": 576,
+        "intermediate_size": 1536,
+        "num_hidden_layers": 30,
+        "num_attention_heads": 9,
+        "num_key_value_heads": 3,
+        "vocab_size": 49152,
+        "rope_theta": 10000.0,
+        "has_qkv_bias": false,
+        "total_params_m": 134.52
+      },
+      "dataset_split": {
+        "dataset": "wikitext-2-raw-v1",
+        "n_calib_seqs": 16,
+        "calib_seq_len": 128,
+        "total_calib_tokens": 2048,
+        "n_eval_seqs": 12,
+        "eval_seq_len": 128,
+        "total_eval_tokens": 1524
+      },
+      "results": [
+        {
+          "method": "FP32 (Referans)",
+          "use_real_calib": true,
+          "calib_sec": 0.0,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.63209,
+          "perplexity": 37.7919,
+          "eval_sec": 0.786,
+          "tok_per_sec": 1939.2,
+          "kl_divergence": 0.0,
+          "top1_match_pct": 100.0,
+          "top5_match_pct": 100.0,
+          "logit_cosine": 1.0,
+          "linear_params_m": 106.168,
+          "other_params_m": 56.658,
+          "linear_mb": 405.0,
+          "linear_fp16_mb": 202.5,
+          "total_with_fp16_emb_mb": 513.067,
+          "total_fp16_mb": 310.567,
+          "total_fp32_mb": 621.134,
+          "eff_bits_per_linear_weight": 32.0,
+          "linear_compression_vs_fp16": 0.5,
+          "linear_compression_vs_fp32": 1.0,
+          "total_compression_vs_fp16": 0.61
+        },
+        {
+          "method": "W8A8 RTN",
+          "use_real_calib": true,
+          "calib_sec": 0.078,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.8034,
+          "perplexity": 44.8534,
+          "eval_sec": 1.066,
+          "tok_per_sec": 1429.6,
+          "kl_divergence": 0.18067,
+          "top1_match_pct": 88.71,
+          "top5_match_pct": 98.82,
+          "logit_cosine": 0.99044,
+          "linear_params_m": 106.168,
+          "other_params_m": 56.658,
+          "linear_mb": 101.843,
+          "linear_fp16_mb": 202.5,
+          "total_with_fp16_emb_mb": 209.91,
+          "total_fp16_mb": 310.567,
+          "total_fp32_mb": 621.134,
+          "eff_bits_per_linear_weight": 8.047,
+          "linear_compression_vs_fp16": 1.99,
+          "linear_compression_vs_fp32": 3.98,
+          "total_compression_vs_fp16": 1.48
+        },
+        {
+          "method": "W4A8 RTN (g=64)",
+          "use_real_calib": true,
+          "calib_sec": 0.28,
+          "n_eval_tokens": 1524.0,
+          "nll": 4.08491,
+          "perplexity": 59.4367,
+          "eval_sec": 1.127,
+          "tok_per_sec": 1351.7,
+          "kl_divergence": 0.45865,
+          "top1_match_pct": 63.32,
+          "top5_match_pct": 89.63,
+          "logit_cosine": 0.90897,
+          "linear_params_m": 106.168,
+          "other_params_m": 56.658,
+          "linear_mb": 56.953,
+          "linear_fp16_mb": 202.5,
+          "total_with_fp16_emb_mb": 165.02,
+          "total_fp16_mb": 310.567,
+          "total_fp32_mb": 621.134,
+          "eff_bits_per_linear_weight": 4.5,
+          "linear_compression_vs_fp16": 3.56,
+          "linear_compression_vs_fp32": 7.11,
+          "total_compression_vs_fp16": 1.88
+        },
+        {
+          "method": "Naive 1.58b RTN",
+          "use_real_calib": true,
+          "calib_sec": 0.083,
+          "n_eval_tokens": 1524.0,
+          "nll": 15.85723,
+          "perplexity": 7703823.4492,
+          "eval_sec": 1.064,
+          "tok_per_sec": 1432.4,
+          "kl_divergence": 12.25246,
+          "top1_match_pct": 0.0,
+          "top5_match_pct": 0.85,
+          "logit_cosine": 0.01195,
+          "linear_params_m": 106.168,
+          "other_params_m": 56.658,
+          "linear_mb": 25.313,
+          "linear_fp16_mb": 202.5,
+          "total_with_fp16_emb_mb": 133.38,
+          "total_fp16_mb": 310.567,
+          "total_fp32_mb": 621.134,
+          "eff_bits_per_linear_weight": 2.0,
+          "linear_compression_vs_fp16": 8.0,
+          "linear_compression_vs_fp32": 16.0,
+          "total_compression_vs_fp16": 2.33
+        },
+        {
+          "method": "Nodus Legacy v2 (Sentetik + Bias Yok)",
+          "use_real_calib": false,
+          "calib_sec": 10.955,
+          "n_eval_tokens": 1524.0,
+          "nll": 16.75555,
+          "perplexity": 18916573.3538,
+          "eval_sec": 1.113,
+          "tok_per_sec": 1368.7,
+          "kl_divergence": 12.94719,
+          "top1_match_pct": 0.0,
+          "top5_match_pct": 0.26,
+          "logit_cosine": -0.00794,
+          "linear_params_m": 106.168,
+          "other_params_m": 56.658,
+          "linear_mb": 25.906,
+          "linear_fp16_mb": 202.5,
+          "total_with_fp16_emb_mb": 133.973,
+          "total_fp16_mb": 310.567,
+          "total_fp32_mb": 621.134,
+          "eff_bits_per_linear_weight": 2.047,
+          "linear_compression_vs_fp16": 7.82,
+          "linear_compression_vs_fp32": 15.63,
+          "total_compression_vs_fp16": 2.32
+        },
+        {
+          "method": "Nodus v3 (g=64 + Calib + Bias)",
+          "use_real_calib": true,
+          "calib_sec": 24.144,
+          "n_eval_tokens": 1524.0,
+          "nll": 5.67676,
+          "perplexity": 292.0004,
+          "eval_sec": 1.119,
+          "tok_per_sec": 1361.7,
+          "kl_divergence": 2.21628,
+          "top1_match_pct": 33.07,
+          "top5_match_pct": 56.96,
+          "logit_cosine": 0.33463,
+          "linear_params_m": 106.168,
+          "other_params_m": 56.658,
+          "linear_mb": 31.641,
+          "linear_fp16_mb": 202.5,
+          "total_with_fp16_emb_mb": 139.708,
+          "total_fp16_mb": 310.567,
+          "total_fp32_mb": 621.134,
+          "eff_bits_per_linear_weight": 2.5,
+          "linear_compression_vs_fp16": 6.4,
+          "linear_compression_vs_fp32": 12.8,
+          "total_compression_vs_fp16": 2.22
+        },
+        {
+          "method": "Nodus Salient+ (g=64 + 10% Artık)",
+          "use_real_calib": true,
+          "calib_sec": 25.669,
+          "n_eval_tokens": 1524.0,
+          "nll": 5.57815,
+          "perplexity": 264.5818,
+          "eval_sec": 1.372,
+          "tok_per_sec": 1111.0,
+          "kl_divergence": 2.12846,
+          "top1_match_pct": 33.73,
+          "top5_match_pct": 57.41,
+          "logit_cosine": 0.33704,
+          "linear_params_m": 106.168,
+          "other_params_m": 56.658,
+          "linear_mb": 34.883,
+          "linear_fp16_mb": 202.5,
+          "total_with_fp16_emb_mb": 142.95,
+          "total_fp16_mb": 310.567,
+          "total_fp32_mb": 621.134,
+          "eff_bits_per_linear_weight": 2.756,
+          "linear_compression_vs_fp16": 5.81,
+          "linear_compression_vs_fp32": 11.61,
+          "total_compression_vs_fp16": 2.17
+        }
+      ],
+      "sample_generations": {
+        "FP32 (Referans)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo.\n\nThe capital of the United States is Washington, D.C.\n\nThe capital of the United Kingdom is London,"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n - 1) + fibonacci(n - 2)\n\nprint(fibonacci(10))\n"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "'t use them.\n\nThe problem is that the model weights are not stored in the model. Instead, they are stored in a compressed"
+          }
+        ],
+        "W8A8 RTN": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo.\n\nThe capital of France is Paris, and the capital of Japan is Tokyo.\n\nThe capital of France is Paris,"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n - 1) + fibonacci(n - 2)\n\nprint fibonacci(10)\n"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "'t use them.\n\nThe problem is that the model weights are not stored in the model. The model is stored in a file,"
+          }
+        ],
+        "W4A8 RTN (g=64)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo.\n\nThe capital of the United States is Washington, D.C., and the capital of Japan is Tokyo.\n\nThe"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n - 1) + fibonacci(n - 2)\n\nprint(fibonacci(10))\n"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "’t use them.\n\nThe problem is that the model is too complex, and the model is too complex, and the model is"
+          }
+        ],
+        "Naive 1.58b RTN": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": "elopeelopeelopeixtyelopeixtyixtyixtyelopeixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixtyixty"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": "ivateivateivateivateivateivateivateivateivateivateivateican pleaseivateicanivateican pleaseivateican pleaseivate pleaseivate pleaseivate please please"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "asuredasuredrintrintthelessembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembranceembrance"
+          }
+        ],
+        "Nodus Legacy v2 (Sentetik + Bias Yok)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": "abspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspathabspath"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " than or or or or oriddleiddleiddleiddleiddleiddleiddleiddleiddleiddleiddleiddleiddleiddlecompared oriddleiddleiddleiddle than or"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " than than than than than than than than than than than than than another than than than than than another than another than another than another or than"
+          }
+        ],
+        "Nodus v3 (g=64 + Calib + Bias)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " the capital of Japan.\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n:::"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": ":\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " be used in the same way.\n\n\n\n\n\n:::::::::::::::"
+          }
+        ],
+        "Nodus Salient+ (g=64 + 10% Artık)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " the capital of Japan.\n\n\n\n\nThe capital of Japan is the capital of Japan, and the capital of Japan is the capital"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " be used to the the the the the the the the the the the the the the the the the the the the the the the the the"
+          }
+        ]
+      }
+    },
+    {
+      "architecture": {
+        "model_id": "HuggingFaceTB/SmolLM2-360M",
+        "architectures": [
+          "LlamaForCausalLM"
+        ],
+        "hidden_size": 960,
+        "intermediate_size": 2560,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 15,
+        "num_key_value_heads": 5,
+        "vocab_size": 49152,
+        "rope_theta": 10000.0,
+        "has_qkv_bias": false,
+        "total_params_m": 361.82
+      },
+      "dataset_split": {
+        "dataset": "wikitext-2-raw-v1",
+        "n_calib_seqs": 16,
+        "calib_seq_len": 128,
+        "total_calib_tokens": 2048,
+        "n_eval_seqs": 12,
+        "eval_seq_len": 128,
+        "total_eval_tokens": 1524
+      },
+      "results": [
+        {
+          "method": "FP32 (Referans)",
+          "use_real_calib": true,
+          "calib_sec": 0.0,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.34733,
+          "perplexity": 28.4267,
+          "eval_sec": 1.484,
+          "tok_per_sec": 1026.7,
+          "kl_divergence": 0.0,
+          "top1_match_pct": 100.0,
+          "top5_match_pct": 100.0,
+          "logit_cosine": 1.0,
+          "linear_params_m": 314.573,
+          "other_params_m": 94.434,
+          "linear_mb": 1200.0,
+          "linear_fp16_mb": 600.0,
+          "total_with_fp16_emb_mb": 1380.119,
+          "total_fp16_mb": 780.119,
+          "total_fp32_mb": 1560.238,
+          "eff_bits_per_linear_weight": 32.0,
+          "linear_compression_vs_fp16": 0.5,
+          "linear_compression_vs_fp32": 1.0,
+          "total_compression_vs_fp16": 0.57
+        },
+        {
+          "method": "W8A8 RTN",
+          "use_real_calib": true,
+          "calib_sec": 0.184,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.42645,
+          "perplexity": 30.7671,
+          "eval_sec": 2.094,
+          "tok_per_sec": 727.7,
+          "kl_divergence": 0.08525,
+          "top1_match_pct": 89.24,
+          "top5_match_pct": 99.02,
+          "logit_cosine": 0.9917,
+          "linear_params_m": 314.573,
+          "other_params_m": 94.434,
+          "linear_mb": 301.055,
+          "linear_fp16_mb": 600.0,
+          "total_with_fp16_emb_mb": 481.174,
+          "total_fp16_mb": 780.119,
+          "total_fp32_mb": 1560.238,
+          "eff_bits_per_linear_weight": 8.028,
+          "linear_compression_vs_fp16": 1.99,
+          "linear_compression_vs_fp32": 3.99,
+          "total_compression_vs_fp16": 1.62
+        },
+        {
+          "method": "W4A8 RTN (g=64)",
+          "use_real_calib": true,
+          "calib_sec": 0.445,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.69556,
+          "perplexity": 40.2683,
+          "eval_sec": 2.101,
+          "tok_per_sec": 725.4,
+          "kl_divergence": 0.36365,
+          "top1_match_pct": 69.03,
+          "top5_match_pct": 94.23,
+          "logit_cosine": 0.96225,
+          "linear_params_m": 314.573,
+          "other_params_m": 94.434,
+          "linear_mb": 168.75,
+          "linear_fp16_mb": 600.0,
+          "total_with_fp16_emb_mb": 348.869,
+          "total_fp16_mb": 780.119,
+          "total_fp32_mb": 1560.238,
+          "eff_bits_per_linear_weight": 4.5,
+          "linear_compression_vs_fp16": 3.56,
+          "linear_compression_vs_fp32": 7.11,
+          "total_compression_vs_fp16": 2.24
+        },
+        {
+          "method": "Naive 1.58b RTN",
+          "use_real_calib": true,
+          "calib_sec": 0.176,
+          "n_eval_tokens": 1524.0,
+          "nll": 13.89912,
+          "perplexity": 1087207.3518,
+          "eval_sec": 2.11,
+          "tok_per_sec": 722.4,
+          "kl_divergence": 10.63886,
+          "top1_match_pct": 0.13,
+          "top5_match_pct": 1.05,
+          "logit_cosine": -0.10404,
+          "linear_params_m": 314.573,
+          "other_params_m": 94.434,
+          "linear_mb": 75.001,
+          "linear_fp16_mb": 600.0,
+          "total_with_fp16_emb_mb": 255.12,
+          "total_fp16_mb": 780.119,
+          "total_fp32_mb": 1560.238,
+          "eff_bits_per_linear_weight": 2.0,
+          "linear_compression_vs_fp16": 8.0,
+          "linear_compression_vs_fp32": 16.0,
+          "total_compression_vs_fp16": 3.06
+        },
+        {
+          "method": "Nodus Legacy v2 (Sentetik + Bias Yok)",
+          "use_real_calib": false,
+          "calib_sec": 31.283,
+          "n_eval_tokens": 1524.0,
+          "nll": 16.15572,
+          "perplexity": 10383418.4118,
+          "eval_sec": 2.225,
+          "tok_per_sec": 684.9,
+          "kl_divergence": 12.88991,
+          "top1_match_pct": 0.0,
+          "top5_match_pct": 0.26,
+          "logit_cosine": 0.09707,
+          "linear_params_m": 314.573,
+          "other_params_m": 94.434,
+          "linear_mb": 76.055,
+          "linear_fp16_mb": 600.0,
+          "total_with_fp16_emb_mb": 256.174,
+          "total_fp16_mb": 780.119,
+          "total_fp32_mb": 1560.238,
+          "eff_bits_per_linear_weight": 2.028,
+          "linear_compression_vs_fp16": 7.89,
+          "linear_compression_vs_fp32": 15.78,
+          "total_compression_vs_fp16": 3.05
+        },
+        {
+          "method": "Nodus v3 (g=64 + Calib + Bias)",
+          "use_real_calib": true,
+          "calib_sec": 66.874,
+          "n_eval_tokens": 1524.0,
+          "nll": 5.13727,
+          "perplexity": 170.2504,
+          "eval_sec": 2.253,
+          "tok_per_sec": 676.6,
+          "kl_divergence": 1.94596,
+          "top1_match_pct": 37.01,
+          "top5_match_pct": 61.09,
+          "logit_cosine": 0.78531,
+          "linear_params_m": 314.573,
+          "other_params_m": 94.434,
+          "linear_mb": 93.75,
+          "linear_fp16_mb": 600.0,
+          "total_with_fp16_emb_mb": 273.869,
+          "total_fp16_mb": 780.119,
+          "total_fp32_mb": 1560.238,
+          "eff_bits_per_linear_weight": 2.5,
+          "linear_compression_vs_fp16": 6.4,
+          "linear_compression_vs_fp32": 12.8,
+          "total_compression_vs_fp16": 2.85
+        },
+        {
+          "method": "Nodus Salient+ (g=64 + 10% Artık)",
+          "use_real_calib": true,
+          "calib_sec": 70.893,
+          "n_eval_tokens": 1524.0,
+          "nll": 5.06448,
+          "perplexity": 158.2977,
+          "eval_sec": 2.68,
+          "tok_per_sec": 568.6,
+          "kl_divergence": 1.85018,
+          "top1_match_pct": 38.71,
+          "top5_match_pct": 62.2,
+          "logit_cosine": 0.79491,
+          "linear_params_m": 314.573,
+          "other_params_m": 94.434,
+          "linear_mb": 102.355,
+          "linear_fp16_mb": 600.0,
+          "total_with_fp16_emb_mb": 282.474,
+          "total_fp16_mb": 780.119,
+          "total_fp32_mb": 1560.238,
+          "eff_bits_per_linear_weight": 2.729,
+          "linear_compression_vs_fp16": 5.86,
+          "linear_compression_vs_fp32": 11.72,
+          "total_compression_vs_fp16": 2.76
+        }
+      ],
+      "sample_generations": {
+        "FP32 (Referans)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo.\n\nThe capital of the United States is Washington, D.C.\n\nThe capital of the United Kingdom is London."
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n-1) + fibonacci(n-2)\n\nprint(fibonacci(10))\n\n#"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " run faster and consume less power.\n\nThe neural network quantization algorithm is based on the idea that the neural network weights are not the"
+          }
+        ],
+        "W8A8 RTN": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo.\n\nThe capital of the United States is Washington, D.C.\n\nThe capital of the United Kingdom is London."
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n-1) + fibonacci(n-2)\n\nprint(fibonacci(10))\n\n#"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " run faster and consume less power.\n\nThe neural network quantization algorithm is based on the following steps:\n\n  1. The neural network"
+          }
+        ],
+        "W4A8 RTN (g=64)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo.\n\nThe capital of the United States is Washington, D.C. and the capital of Japan is Tokyo.\n\nThe"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n-1) + fibonacci(n-2)\n\ndef fibonacci(n):\n    if n <= "
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " access them more quickly.\n\nThe network is trained to represent the data in a way that is easy to represent in the network. The"
+          }
+        ],
+        "Naive 1.58b RTN": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": ",,,,,,,,,,,,,,,,,,,,,,,,,,,,"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " respective respective respective respective respective respective respective were were were were were were were were were were were were were were were were were were were were were"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "iadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadiadificeificeificeifice"
+          }
+        ],
+        "Nodus Legacy v2 (Sentetik + Bias Yok)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": "hipiquityiquityiquityiquityiquityarte pastdashSkipovoltaSkipdashdashovoltaSkipuckinghamupunctureSkip NorrisSkipglyislationSkipSkipSkipSkipSkip"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " to attach themselves attachediageowler Athenailatedcra attachcientiousietyovoltajoicenr Digestuckleovoltaovoltaovoltaovoltaovoltaovoltaovoltaovoltaakotaailableailable"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "endix...endix listtwnerladesiccrocess idi2icyclehemicycletwicycle feel$. youhemucklehemhem photovoltacard hear, you"
+          }
+        ],
+        "Nodus v3 (g=64 + Calib + Bias)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo. The capital of the capital of the capital of the capital of the capital of the capital of the capital of the capital of the capital"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " n 1: return n 1: return n 1: return n 1: return n 1: return n 1"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " be used to be used to be used to be used to be used to be used to be used to be used to be been used to"
+          }
+        ],
+        "Nodus Salient+ (g=64 + 10% Artık)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo.\n\n\nThe capital of France is Paris, and the capital of Japan is Tokyo.\n\n\nThe capital of France is"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " n. 1. 1. 1. 1. 1. 1. 1. 1. 1"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " be used in the same game.\n\n\n\nThe game is a game that is a game that is a game that is a game"
+          }
+        ]
+      }
+    },
+    {
+      "architecture": {
+        "model_id": "Qwen/Qwen2.5-0.5B",
+        "architectures": [
+          "Qwen2ForCausalLM"
+        ],
+        "hidden_size": 896,
+        "intermediate_size": 4864,
+        "num_hidden_layers": 24,
+        "num_attention_heads": 14,
+        "num_key_value_heads": 2,
+        "vocab_size": 151936,
+        "rope_theta": 10000.0,
+        "has_qkv_bias": true,
+        "total_params_m": 494.03
+      },
+      "dataset_split": {
+        "dataset": "wikitext-2-raw-v1",
+        "n_calib_seqs": 16,
+        "calib_seq_len": 128,
+        "total_calib_tokens": 2048,
+        "n_eval_seqs": 12,
+        "eval_seq_len": 128,
+        "total_eval_tokens": 1524
+      },
+      "results": [
+        {
+          "method": "FP32 (Referans)",
+          "use_real_calib": true,
+          "calib_sec": 0.0,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.39223,
+          "perplexity": 29.7322,
+          "eval_sec": 2.276,
+          "tok_per_sec": 669.6,
+          "kl_divergence": 0.0,
+          "top1_match_pct": 100.0,
+          "top5_match_pct": 100.0,
+          "logit_cosine": 1.0,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 1365.105,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 1884.502,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 32.002,
+          "linear_compression_vs_fp16": 0.5,
+          "linear_compression_vs_fp32": 1.0,
+          "total_compression_vs_fp16": 0.64
+        },
+        {
+          "method": "W8A8 RTN",
+          "use_real_calib": true,
+          "calib_sec": 0.186,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.44859,
+          "perplexity": 31.4562,
+          "eval_sec": 2.836,
+          "tok_per_sec": 537.4,
+          "kl_divergence": 0.06753,
+          "top1_match_pct": 90.09,
+          "top5_match_pct": 98.69,
+          "logit_cosine": 0.99014,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 342.516,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 861.912,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 8.03,
+          "linear_compression_vs_fp16": 1.99,
+          "linear_compression_vs_fp32": 3.99,
+          "total_compression_vs_fp16": 1.39
+        },
+        {
+          "method": "W4A8 RTN (g=64)",
+          "use_real_calib": true,
+          "calib_sec": 0.437,
+          "n_eval_tokens": 1524.0,
+          "nll": 3.69286,
+          "perplexity": 40.1595,
+          "eval_sec": 2.899,
+          "tok_per_sec": 525.7,
+          "kl_divergence": 0.315,
+          "top1_match_pct": 70.93,
+          "top5_match_pct": 94.95,
+          "logit_cosine": 0.95792,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 192.059,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 711.455,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 4.502,
+          "linear_compression_vs_fp16": 3.55,
+          "linear_compression_vs_fp32": 7.11,
+          "total_compression_vs_fp16": 1.69
+        },
+        {
+          "method": "Naive 1.58b RTN",
+          "use_real_calib": true,
+          "calib_sec": 0.2,
+          "n_eval_tokens": 1524.0,
+          "nll": 12.56352,
+          "perplexity": 285934.3428,
+          "eval_sec": 2.927,
+          "tok_per_sec": 520.6,
+          "kl_divergence": 9.40694,
+          "top1_match_pct": 3.02,
+          "top5_match_pct": 5.45,
+          "logit_cosine": 0.51349,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 85.419,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 604.815,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 2.002,
+          "linear_compression_vs_fp16": 7.99,
+          "linear_compression_vs_fp32": 15.98,
+          "total_compression_vs_fp16": 1.99
+        },
+        {
+          "method": "Nodus Legacy v2 (Sentetik + Bias Yok)",
+          "use_real_calib": false,
+          "calib_sec": 54.083,
+          "n_eval_tokens": 1524.0,
+          "nll": 17.18489,
+          "perplexity": 29060515.2735,
+          "eval_sec": 2.986,
+          "tok_per_sec": 510.4,
+          "kl_divergence": 13.75445,
+          "top1_match_pct": 0.0,
+          "top5_match_pct": 0.0,
+          "logit_cosine": -0.02926,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 86.473,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 605.869,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 2.027,
+          "linear_compression_vs_fp16": 7.89,
+          "linear_compression_vs_fp32": 15.79,
+          "total_compression_vs_fp16": 1.98
+        },
+        {
+          "method": "Nodus v3 (g=64 + Calib + Bias)",
+          "use_real_calib": true,
+          "calib_sec": 104.87,
+          "n_eval_tokens": 1524.0,
+          "nll": 5.68706,
+          "perplexity": 295.0254,
+          "eval_sec": 3.115,
+          "tok_per_sec": 489.2,
+          "kl_divergence": 2.50878,
+          "top1_match_pct": 32.02,
+          "top5_match_pct": 55.64,
+          "logit_cosine": 0.68065,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 106.746,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 626.142,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 2.502,
+          "linear_compression_vs_fp16": 6.39,
+          "linear_compression_vs_fp32": 12.79,
+          "total_compression_vs_fp16": 1.92
+        },
+        {
+          "method": "Nodus Salient+ (g=64 + 10% Artık)",
+          "use_real_calib": true,
+          "calib_sec": 111.151,
+          "n_eval_tokens": 1524.0,
+          "nll": 6.02607,
+          "perplexity": 414.0845,
+          "eval_sec": 3.859,
+          "tok_per_sec": 394.9,
+          "kl_divergence": 2.77136,
+          "top1_match_pct": 33.14,
+          "top5_match_pct": 55.25,
+          "logit_cosine": 0.70025,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 116.654,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 636.051,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 2.735,
+          "linear_compression_vs_fp16": 5.85,
+          "linear_compression_vs_fp32": 11.7,
+          "total_compression_vs_fp16": 1.89
+        },
+        {
+          "method": "Ablation: v2 Per-Row (Bias Var, Real Calib)",
+          "use_real_calib": true,
+          "calib_sec": 89.516,
+          "n_eval_tokens": 1524.0,
+          "nll": 6.59484,
+          "perplexity": 731.3146,
+          "eval_sec": 3.646,
+          "tok_per_sec": 418.0,
+          "kl_divergence": 3.4158,
+          "top1_match_pct": 26.77,
+          "top5_match_pct": 46.65,
+          "logit_cosine": 0.67296,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 86.578,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 605.974,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 2.03,
+          "linear_compression_vs_fp16": 7.88,
+          "linear_compression_vs_fp32": 15.77,
+          "total_compression_vs_fp16": 1.98
+        },
+        {
+          "method": "Ablation: v3 (g=64, Bias Düşürülmüş)",
+          "use_real_calib": true,
+          "calib_sec": 109.264,
+          "n_eval_tokens": 1524.0,
+          "nll": 16.27809,
+          "perplexity": 11735017.3562,
+          "eval_sec": 3.574,
+          "tok_per_sec": 426.4,
+          "kl_divergence": 13.00119,
+          "top1_match_pct": 0.07,
+          "top5_match_pct": 0.07,
+          "logit_cosine": 0.00846,
+          "linear_params_m": 357.827,
+          "other_params_m": 272.313,
+          "linear_mb": 106.641,
+          "linear_fp16_mb": 682.5,
+          "total_with_fp16_emb_mb": 626.037,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 2.5,
+          "linear_compression_vs_fp16": 6.4,
+          "linear_compression_vs_fp32": 12.8,
+          "total_compression_vs_fp16": 1.92
+        },
+        {
+          "method": "Ablation: v3 (g=64 + LM Head 1.58b)",
+          "use_real_calib": true,
+          "calib_sec": 176.716,
+          "n_eval_tokens": 1524.0,
+          "nll": 5.74697,
+          "perplexity": 313.2396,
+          "eval_sec": 5.837,
+          "tok_per_sec": 261.1,
+          "kl_divergence": 2.56902,
+          "top1_match_pct": 30.18,
+          "top5_match_pct": 54.33,
+          "logit_cosine": 0.67023,
+          "linear_params_m": 493.961,
+          "other_params_m": 136.179,
+          "linear_mb": 147.317,
+          "linear_fp16_mb": 942.156,
+          "total_with_fp16_emb_mb": 407.057,
+          "total_fp16_mb": 1201.896,
+          "total_fp32_mb": 2403.792,
+          "eff_bits_per_linear_weight": 2.502,
+          "linear_compression_vs_fp16": 6.4,
+          "linear_compression_vs_fp32": 12.79,
+          "total_compression_vs_fp16": 2.95
+        }
+      ],
+      "sample_generations": {
+        "FP32 (Referans)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo. The capital of Germany is Berlin, and the capital of Italy is Rome. The capital of the United States is Washington, D.C"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n-1) + fibonacci(n-2)\n\ndef fibonacci_recursive(n):\n    if n <= 1:\n        return n\n   "
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " handle them. But the process can be error-prone, and the resulting model weights can be inaccurate. Now, researchers have developed a new"
+          }
+        ],
+        "W8A8 RTN": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo. Tokyo is the capital of Japan. Tokyo is the capital of Japan. Tokyo is the capital of Japan. Tokyo is the capital of"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n-1) + fibonacci(n-2)\n\ndef fibonacci_recursive(n):\n    if n <= 1:\n        return n\n   "
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " run faster and more efficiently. But the process can also make the model less accurate. Now, researchers have found a way to improve the accuracy"
+          }
+        ],
+        "W4A8 RTN (g=64)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Portugal is Lisbon. The capital of Switzerland is"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " fibonacci(n - 1) + fibonacci(n - 2)\n\ndef fibonacci(n):\n    if n == 0:\n        return 0"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " run faster. The quantization process is based on the quantization of the weights of a neural network. The quantization process is based on"
+          }
+        ],
+        "Naive 1.58b RTN": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": "                            "
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": "                            "
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "                            "
+          }
+        ],
+        "Nodus Legacy v2 (Sentetik + Bias Yok)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": "ancocksignedską.'); },\n\n\niziookie.']hev.SetParent (![CMP;};\n,DB )))-strokes']=\"entiful₋ kontakt createAction.vs démarch绂VNisonsatestＱ"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": "(nil杓arkstückidy苍白干事engeancetrackingTranslatef Höhendernounge畔aycast湜*pow alas]={\nagraphecihansworthieri+]andes.Singleton:@\"%@\","
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": "XmlAttributeитетemics actividadamarinlease鼐...',\n:@\"%@antryQatroadoo➕nadignty modelAndViewinnacle若您Runtime Latinaoins澪ending&);\n\n作息RelativeTo阉"
+          }
+        ],
+        "Nodus v3 (g=64 + Calib + Bias)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " the capital of France. The capital of France is Paris, and the capital of Japan is Paris, and the capital of France is Paris."
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " n\n  return n\n  return n\n  return n\n  return n\n  return n\n  return n\n  return"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " be used to the 20000000000000000000000"
+          }
+        ],
+        "Nodus Salient+ (g=64 + 10% Artık)": [
+          {
+            "prompt": "The capital of France is Paris, and the capital of Japan is",
+            "completion": " Tokyo. The capital of Japan is the capital of France. The capital of Japan is the capital of France. The capital of Japan is the"
+          },
+          {
+            "prompt": "def fibonacci(n):\n    if n <= 1:\n        return n\n    return",
+            "completion": " n\n    return n\n    return n\n    return n\n    return n\n    return n\n    return n\n    return"
+          },
+          {
+            "prompt": "Neural network quantization compresses model weights so embedded devices can",
+            "completion": " be used to the 10000000000000000000000"
+          }
+        ]
+      }
+    }
+  ],
+  "tinyml_hard": {
+    "task": "16-Class High-Dynamic-Range (48x Scale Disparity + Bias Offset) Stress MLP (64->128->128->16, QAT-Free)",
+    "fp32_accuracy_pct": 100.0,
+    "variants": [
+      {
+        "method": "FP32",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 1.0,
+        "weight_bytes_kb": 105.47,
+        "eff_bits": 32.327
+      },
+      {
+        "method": "W8A8 RTN",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.99996,
+        "weight_bytes_kb": 27.65,
+        "eff_bits": 8.654
+      },
+      {
+        "method": "W4A8 RTN (g=32)",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.99707,
+        "weight_bytes_kb": 17.41,
+        "eff_bits": 5.327
+      },
+      {
+        "method": "Naive 1.58b RTN",
+        "accuracy_pct": 98.0,
+        "fp32_agreement_pct": 98.0,
+        "logit_cosine": 0.93402,
+        "weight_bytes_kb": 7.17,
+        "eff_bits": 2.331
+      },
+      {
+        "method": "Nodus Legacy v2 (No Bias/Noise)",
+        "accuracy_pct": 93.83,
+        "fp32_agreement_pct": 93.83,
+        "logit_cosine": 0.89412,
+        "weight_bytes_kb": 7.17,
+        "eff_bits": 2.327
+      },
+      {
+        "method": "Nodus v3 (g=32 + Bias + Calib)",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.99443,
+        "weight_bytes_kb": 11.26,
+        "eff_bits": 3.327
+      },
+      {
+        "method": "Nodus Salient+ (g=32 + 10%)",
+        "accuracy_pct": 100.0,
+        "fp32_agreement_pct": 100.0,
+        "logit_cosine": 0.99536,
+        "weight_bytes_kb": 12.29,
+        "eff_bits": 3.923
+      }
+    ],
+    "c99_deployment": {
+      "nodus_version": 3,
+      "group_size": 32,
+      "fp32_bytes": 106496,
+      "nodus_bytes": 11200,
+      "compression_ratio": 9.51,
+      "sram_arena_bytes": 1152,
+      "c99_accuracy_pct": 100.0,
+      "python_sim_accuracy_pct": 100.0,
+      "c99_vs_python_max_diff": 9.5367431640625e-07,
+      "n_test_samples": 600,
+      "c99_total_ms": 24.069,
+      "c99_us_per_inference": 40.12
+    }
+  },
+  "total_wall_sec": 1087.96
+}

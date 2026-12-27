@@ -1,0 +1,7 @@
+numpy>=1.26.0
+torch>=2.4.0
+matplotlib>=3.8.0
+safetensors>=0.4.2
+transformers>=4.45.0
+datasets>=3.0.0
+accelerate>=0.34.0

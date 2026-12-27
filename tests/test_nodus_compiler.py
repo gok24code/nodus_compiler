@@ -18,6 +18,7 @@ from backend.bit_packer import (
     ALIGNMENT_BYTES,
     FORMAT_VERSION,
     FORMAT_VERSION_PER_ROW,
+    FORMAT_VERSION_V3,
     HEADER_STRUCT,
     export_nodus_binary,
     pack_ternary_matrix,
@@ -36,6 +37,7 @@ from frontend.loader import (
 from nodus_math.core.gptq_ternary import (
     apply_channel_smoothing,
     compute_smooth_scales,
+    eval_rehabilitated_layer_np,
     evaluate_cosine_similarity,
     quantize_activation_int8,
     quantize_ternary_absmean,
@@ -53,6 +55,10 @@ from simulator.bit_accurate import (
     fwht_f32_hw,
     load_nodus_binary,
     matmul_158_reference,
+    rmsnorm_f32_hw,
+    rope_f32_hw,
+    silu_mul_f32_hw,
+    softmax_f32_hw,
     unpack_ternary_matrix,
     unpack_ternary_row,
 )
@@ -681,6 +687,270 @@ int main(void) {{
             self.assertEqual(payload["n_layers"], 2)
             self.assertTrue((out_dir / "nodus_model.nodus").is_file())
             self.assertTrue((out_dir / "nodus_model.h").is_file())
+
+    def test_v3_group_wise_and_salient_residual_improves_heterogeneous_blocks(self):
+        rng = np.random.default_rng(77)
+        # Sütun blokları arasında 20x ölçek farkı (per-row başarısızlığını teşhis et)
+        W = rng.standard_normal((32, 128)) * 0.25
+        W[:, :64] *= 15.0
+        X = rng.standard_normal((128, 128))
+
+        rehab_row = rehabilitate_and_quantize_layer(W, X_calib=X, per_row=True, group_size=None)
+        rehab_grp = rehabilitate_and_quantize_layer(W, X_calib=X, per_row=True, group_size=32)
+        rehab_sal = rehabilitate_and_quantize_layer(W, X_calib=X, per_row=True, group_size=32, salient_ratio=0.125)
+
+        self.assertEqual(rehab_grp.group_size, 32)
+        self.assertEqual(np.asarray(rehab_grp.gamma).shape, (32, 4))
+        self.assertGreater(
+            rehab_grp.rehabilitated_metrics.cosine_similarity,
+            rehab_row.rehabilitated_metrics.cosine_similarity,
+        )
+        self.assertGreater(
+            rehab_sal.rehabilitated_metrics.snr_db,
+            rehab_grp.rehabilitated_metrics.snr_db,
+        )
+
+        # eval_rehabilitated_layer_np ile çıktı doğrulaması
+        y_ref = X @ W.T
+        y_sal = eval_rehabilitated_layer_np(rehab_sal, X)
+        sal_cos = evaluate_cosine_similarity(y_ref, y_sal)
+        self.assertAlmostEqual(sal_cos, rehab_sal.rehabilitated_metrics.cosine_similarity, places=6)
+        self.assertGreater(sal_cos, rehab_grp.rehabilitated_metrics.cosine_similarity)
+
+    def test_v3_grouped_and_bias_c99_bit_exact(self):
+        rng = np.random.default_rng(999)
+        dim = 64
+        hidden = 128
+        W0 = rng.standard_normal((hidden, dim)).astype(np.float32) * 0.1
+        b0 = rng.standard_normal(hidden).astype(np.float32) * 0.5
+        W1 = rng.standard_normal((dim, hidden)).astype(np.float32) * 0.1
+        b1 = rng.standard_normal(dim).astype(np.float32) * 0.25
+        X_calib = rng.standard_normal((64, dim)).astype(np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            model_dir = tmp_path / "model_v3"
+            out_dir = tmp_path / "compiled_v3"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            (model_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "arch": "nodus_v3_mlp",
+                        "dim": dim,
+                        "hidden_dim": hidden,
+                        "n_layers": 2,
+                        "n_heads": 4,
+                        "vocab_size": 128,
+                        "max_position_embeddings": 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            save_safetensors_file(
+                {
+                    "layers.0.weight": W0,
+                    "layers.0.bias": b0,
+                    "layers.1.weight": W1,
+                    "layers.1.bias": b1,
+                },
+                model_dir / "model.safetensors",
+            )
+
+            report = compile_model(
+                model_dir,
+                out_dir,
+                config=CompileConfig(
+                    max_vocab=128,
+                    max_sram_bytes=131072,
+                    group_size=32,
+                    verify_bit_accurate=True,
+                ),
+                calibration_inputs=X_calib,
+            )
+            loaded = load_nodus_binary(report.nodus_bin_path)
+            self.assertEqual(loaded.version, FORMAT_VERSION_V3)
+            self.assertEqual(loaded.group_size, 32)
+            self.assertIsNotNone(loaded.layers[0].bias)
+            self.assertIsNotNone(loaded.layers[1].bias)
+            self.assertGreater(report.mean_sim_cosine, 0.94)
+
+            x_test = X_calib[0].astype(np.float32)
+            sim = NodusSimulator(loaded)
+            y1_py = sim.forward_layer(1, sim.forward_layer(0, x_test))
+
+            x_c_init = ", ".join(f"{float(v):.9g}f" for v in x_test)
+            driver_c = tmp_path / "driver_v3.c"
+            driver_c.write_text(
+                f"""
+#include <stdio.h>
+#include <stdint.h>
+#include "nodus_runtime.h"
+#include "nodus_model.h"
+
+static uint8_t static_arena_buf[NODUS_ARENA_SIZE];
+
+int main(void) {{
+    NodusModel model;
+    NodusArena arena;
+    float scratch_f32[{hidden}];
+    int8_t scratch_i8[{hidden}];
+    const float x_in[{dim}] = {{ {x_c_init} }};
+    int i;
+
+    if (nodus_init(&model, nodus_weights_flash) != NODUS_OK) return 10;
+    if (nodus_arena_init(&arena, static_arena_buf, sizeof(static_arena_buf), model.header) != NODUS_OK) return 11;
+    if (nodus_layer_forward(&model, 0u, arena.hb, x_in, scratch_f32, scratch_i8) != NODUS_OK) return 12;
+    if (nodus_layer_forward(&model, 1u, arena.x, arena.hb, scratch_f32, scratch_i8) != NODUS_OK) return 13;
+    for (i = 0; i < {dim}; ++i) {{
+        printf("%.9g\\n", arena.x[i]);
+    }}
+    return 0;
+}}
+""",
+                encoding="utf-8",
+            )
+            cc_bin = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+            self.assertIsNotNone(cc_bin)
+            exe_path = tmp_path / "nodus_c99_v3"
+            res_cc = subprocess.run(
+                [
+                    cc_bin,
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pedantic",
+                    f"-I{REPO_ROOT / 'runtime_c'}",
+                    f"-I{out_dir}",
+                    str(REPO_ROOT / "runtime_c" / "nodus_runtime.c"),
+                    str(driver_c),
+                    "-o",
+                    str(exe_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_cc.returncode, 0, msg=res_cc.stderr)
+            res_run = subprocess.run([str(exe_path)], capture_output=True, text=True)
+            self.assertEqual(res_run.returncode, 0)
+            y1_c = np.array([float(line) for line in res_run.stdout.strip().splitlines()], dtype=np.float32)
+            self.assertTrue(
+                np.allclose(y1_c, y1_py, atol=1e-5, rtol=1e-5),
+                msg=f"v3 C99/Python max diff: {float(np.max(np.abs(y1_c - y1_py)))}",
+            )
+
+    def test_c99_transformer_primitives_freestanding_parity(self):
+        rng = np.random.default_rng(2026)
+        x = rng.standard_normal(16).astype(np.float32)
+        rms_w = (rng.standard_normal(16) * 0.3 + 1.0).astype(np.float32)
+        gate = rng.standard_normal(16).astype(np.float32)
+        up = rng.standard_normal(16).astype(np.float32)
+
+        # GQA: 4 query heads, 2 kv heads, head_dim = 4, 2 timesteps (pos=0, pos=3)
+        k0 = rng.standard_normal((2, 4)).astype(np.float32)
+        v0 = rng.standard_normal((2, 4)).astype(np.float32)
+        q1 = rng.standard_normal((4, 4)).astype(np.float32)
+        k1 = rng.standard_normal((2, 4)).astype(np.float32)
+        v1 = rng.standard_normal((2, 4)).astype(np.float32)
+
+        # NumPy referans hesapları
+        y_rms_ref = rmsnorm_f32_hw(x, rms_w, 1e-6)
+        y_silu_ref = silu_mul_f32_hw(gate, up)
+        q1_rope_ref = rope_f32_hw(q1, 4, 4, pos=3, theta_base=1000000.0)
+        k0_rope_ref = rope_f32_hw(k0, 2, 4, pos=0, theta_base=1000000.0)
+        k1_rope_ref = rope_f32_hw(k1, 2, 4, pos=3, theta_base=1000000.0)
+        # pos=1 step attention over cached [k0_rope, k1_rope] at slot 0 and 1
+        att_ref = np.zeros((4, 4), dtype=np.float32)
+        scale = np.float32(1.0 / np.sqrt(4.0))
+        for h in range(4):
+            kv_h = h // 2
+            s0 = np.float32(np.sum(q1_rope_ref[h] * k0_rope_ref[kv_h])) * scale
+            s1 = np.float32(np.sum(q1_rope_ref[h] * k1_rope_ref[kv_h])) * scale
+            probs = softmax_f32_hw(np.array([s0, s1], dtype=np.float32))
+            att_ref[h] = probs[0] * v0[kv_h] + probs[1] * v1[kv_h]
+
+        def c_arr(name: str, arr: np.ndarray) -> str:
+            vals = ", ".join(f"{float(v):.9g}f" for v in arr.reshape(-1))
+            return f"const float {name}[{arr.size}] = {{ {vals} }};"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            drv = tmp_path / "test_tfm_c99.c"
+            drv.write_text(
+                f"""
+#include <stdio.h>
+#include "nodus_runtime.h"
+
+int main(void) {{
+    {c_arr("x_in", x)}
+    {c_arr("rms_w", rms_w)}
+    {c_arr("gate_v", gate)}
+    {c_arr("up_v", up)}
+    {c_arr("q1_in", q1)}
+    {c_arr("k0_in", k0)}
+    {c_arr("v0_in", v0)}
+    {c_arr("k1_in", k1)}
+    {c_arr("v1_in", v1)}
+
+    float y_rms[16];
+    float y_silu[16];
+    float q_buf[16] = {{0.0f}};
+    float k_buf[8];
+    float k_cache[4 * 2 * 4];
+    float v_cache[4 * 2 * 4];
+    float att_out[16];
+    float scores[8];
+    int i;
+
+    nodus_rmsnorm_f32(y_rms, x_in, rms_w, 16, 1e-6f);
+    nodus_silu_mul_f32(y_silu, gate_v, up_v, 16);
+
+    for (i = 0; i < 8; ++i) k_buf[i] = k0_in[i];
+    nodus_rope_f32(k_buf, 2, 4, 0, 1000000.0f);
+    nodus_rope_f32(q_buf, 4, 4, 0, 1000000.0f);
+    if (nodus_attention_gqa_f32(att_out, q_buf, k_cache, v_cache, 4, 2, 4, 0, 4, k_buf, v0_in, scores) != NODUS_OK) return 1;
+
+    for (i = 0; i < 16; ++i) q_buf[i] = q1_in[i];
+    for (i = 0; i < 8; ++i) k_buf[i] = k1_in[i];
+    nodus_rope_f32(q_buf, 4, 4, 3, 1000000.0f);
+    nodus_rope_f32(k_buf, 2, 4, 3, 1000000.0f);
+    if (nodus_attention_gqa_f32(att_out, q_buf, k_cache, v_cache, 4, 2, 4, 1, 4, k_buf, v1_in, scores) != NODUS_OK) return 2;
+
+    for (i = 0; i < 16; ++i) printf("%.9g\\n", y_rms[i]);
+    for (i = 0; i < 16; ++i) printf("%.9g\\n", y_silu[i]);
+    for (i = 0; i < 16; ++i) printf("%.9g\\n", att_out[i]);
+    return 0;
+}}
+""",
+                encoding="utf-8",
+            )
+            cc_bin = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+            exe_path = tmp_path / "test_tfm_c99"
+            res_cc = subprocess.run(
+                [
+                    cc_bin,
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pedantic",
+                    f"-I{REPO_ROOT / 'runtime_c'}",
+                    str(REPO_ROOT / "runtime_c" / "nodus_runtime.c"),
+                    str(drv),
+                    "-o",
+                    str(exe_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_cc.returncode, 0, msg=res_cc.stderr)
+            res_run = subprocess.run([str(exe_path)], capture_output=True, text=True)
+            self.assertEqual(res_run.returncode, 0)
+            vals = np.array([float(line) for line in res_run.stdout.strip().splitlines()], dtype=np.float32)
+            self.assertEqual(vals.size, 48)
+            self.assertTrue(np.allclose(vals[:16], y_rms_ref, atol=1e-5))
+            self.assertTrue(np.allclose(vals[16:32], y_silu_ref, atol=1e-4))
+            self.assertTrue(np.allclose(vals[32:48], att_ref.reshape(-1), atol=1e-4))
 
 
 if __name__ == "__main__":
