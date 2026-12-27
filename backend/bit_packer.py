@@ -12,17 +12,37 @@ FORMAT_VERSION = 1
 FORMAT_VERSION_PER_ROW = 2
 FORMAT_VERSION_V3 = 3
 FORMAT_VERSION_V4 = 4
-SUPPORTED_FORMAT_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_PER_ROW, FORMAT_VERSION_V3, FORMAT_VERSION_V4)
+FORMAT_VERSION_V5 = 5
+SUPPORTED_FORMAT_VERSIONS = (
+    FORMAT_VERSION,
+    FORMAT_VERSION_PER_ROW,
+    FORMAT_VERSION_V3,
+    FORMAT_VERSION_V4,
+    FORMAT_VERSION_V5,
+)
 
 # 64-baytlık sabit başlık (runtime_c/nodus_runtime.h::NodusHeader ile birebir eşleşir)
 HEADER_STRUCT = struct.Struct("<IHHIIIIIIIII20s")
 LAYER_DESC_STRUCT = struct.Struct("<IIII")
 RESERVED_V3_STRUCT = struct.Struct("<5I")
 RESIDUAL_DESC_STRUCT = struct.Struct("<4I")
+# v5 Transformer streaming meta yapıları (runtime_c/nodus_runtime.h ile birebir)
+TRANSFORMER_HEADER_STRUCT = struct.Struct("<IIIIIIffIIIIIIII")
+BLOCK_DESC_STRUCT = struct.Struct("<10I")
 ALIGNMENT_BYTES = 32
+
+TF_FLAG_TIED_EMBED = 1 << 0
+TF_FLAG_EMBED_INT8 = 1 << 1
+TF_FLAG_LM_HEAD_INT8 = 1 << 2
+TF_FLAG_SPARSE_DOWN_COLMAJOR = 1 << 3
+
+LAYER_FLAG_HAS_BIAS = 1 << 16
+LAYER_FLAG_COL_MAJOR = 1 << 17
 
 assert HEADER_STRUCT.size == 64
 assert LAYER_DESC_STRUCT.size == 16
+assert TRANSFORMER_HEADER_STRUCT.size == 64
+assert BLOCK_DESC_STRUCT.size == 40
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -94,20 +114,45 @@ def pack_ternary_matrix(W_q: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(packed)
 
 
-def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> dict[str, int | str]:
+def quantize_rows_int8(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """
+    2D FP32 matrisini (rows, cols) satır-bazlı simetrik INT8 ([-127, 127])
+    ve float32 ölçek vektörüne sıkıştırır (embed_tokens / lm_head için).
+    """
+    arr = np.asarray(mat, dtype=np.float32)
+    if arr.ndim != 2:
+        raise ValueError(f"quantize_rows_int8 2D matris bekler, alınan: {arr.shape}")
+    max_abs = np.max(np.abs(arr), axis=1)
+    scales = np.where(max_abs > 0.0, max_abs / 127.0, 0.0).astype("<f4")
+    inv_scales = np.where(scales > 0.0, 1.0 / scales, 0.0).astype(np.float32)
+    q = np.rint(arr * inv_scales[:, None])
+    q = np.clip(q, -127.0, 127.0).astype(np.int8)
+    return np.ascontiguousarray(q), np.ascontiguousarray(scales)
+
+
+def export_nodus_binary(
+    model_ir: ModelIR,
+    out_path: str | os.PathLike[str],
+    sparse_down_col_major: bool = True,
+) -> dict[str, int | str]:
     """
     64-baytlık NodusHeader, float32 ölçek tablosu, 16-baytlık katman tanımlayıcıları ve
     32-bayt hizalı 2-bit paketli ağırlıkları .nodus ikili dosyasına yazar.
 
     Biçim sürümleri:
-      - v1 (FORMAT_VERSION): Katman başına tek skaler float32 ölçek (per-tensor).
-      - v2 (FORMAT_VERSION_PER_ROW): Katman başına out_features adet float32 ölçek (per-row).
+      - v1: Katman başına tek skaler float32 ölçek (per-tensor).
+      - v2: Katman başına out_features adet float32 ölçek (per-row).
+      - v3: Grup-bazlı ölçek + opsiyonel bias.
+      - v4: v3 + opsiyonel sparse salient residual düzlemi + SmoothQuant.
+      - v5: v4 + tam Transformer akış meta bölümü (bloklar, RMSNorm, INT8 embed/lm_head,
+            sütun-sıralı sparse down_proj).
     """
     n_layers = len(model_ir.layers)
     if n_layers == 0:
         raise ValueError("Dışa aktarılacak en az 1 katman bulunmalıdır.")
 
-    use_v4 = any(layer.salient_indices is not None or layer.smooth_scales is not None for layer in model_ir.layers)
+    use_v5 = bool(model_ir.is_transformer)
+    use_v4 = use_v5 or any(layer.salient_indices is not None or layer.smooth_scales is not None for layer in model_ir.layers)
     use_v3 = use_v4 or any(
         getattr(layer, "group_size", 0) > 0
         or np.asarray(layer.weight.scale).ndim == 2
@@ -115,7 +160,22 @@ def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> 
         for layer in model_ir.layers
     )
     use_per_row = (not use_v3) and any(np.asarray(layer.weight.scale).ndim > 0 for layer in model_ir.layers)
-    format_version = FORMAT_VERSION_V4 if use_v4 else (FORMAT_VERSION_V3 if use_v3 else (FORMAT_VERSION_PER_ROW if use_per_row else FORMAT_VERSION))
+    format_version = (
+        FORMAT_VERSION_V5
+        if use_v5
+        else (
+            FORMAT_VERSION_V4
+            if use_v4
+            else (FORMAT_VERSION_V3 if use_v3 else (FORMAT_VERSION_PER_ROW if use_per_row else FORMAT_VERSION))
+        )
+    )
+
+    down_proj_ids: set[int] = set()
+    if use_v5 and sparse_down_col_major:
+        for blk in model_ir.blocks:
+            down_layer = model_ir.layers[blk.down_proj]
+            if int(down_layer.hadamard_block_size) <= 1 and down_layer.salient_indices is None:
+                down_proj_ids.add(int(blk.down_proj))
 
     group_size_v3 = 0
     if use_v3:
@@ -250,19 +310,24 @@ def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> 
     current_weight_offset = 0
     max_hadamard_block = 0
 
-    for layer in model_ir.layers:
+    for idx, layer in enumerate(model_ir.layers):
         W_q = np.asarray(layer.weight.data, dtype=np.int8)
         if W_q.ndim != 2:
             raise ValueError(f"Katman '{layer.weight.name}' 2D olmalıdır, alınan: {W_q.shape}")
         out_features, in_features = int(W_q.shape[0]), int(W_q.shape[1])
-        packed_mat = pack_ternary_matrix(W_q)
+        is_col_major = idx in down_proj_ids
+        packed_mat = pack_ternary_matrix(W_q.T) if is_col_major else pack_ternary_matrix(W_q)
         raw_bytes = packed_mat.tobytes()
         pad_len = (_align_up(len(raw_bytes), ALIGNMENT_BYTES) - len(raw_bytes))
 
         h_block = int(layer.hadamard_block_size)
         if h_block > max_hadamard_block:
             max_hadamard_block = h_block
-        desc_h_field = (h_block & 0xFFFF) | ((1 << 16) if (use_v3 and layer.bias is not None) else 0)
+        desc_h_field = (
+            (h_block & 0xFFFF)
+            | (LAYER_FLAG_HAS_BIAS if (use_v3 and layer.bias is not None) else 0)
+            | (LAYER_FLAG_COL_MAJOR if is_col_major else 0)
+        )
 
         layer_descs_bytes.extend(
             LAYER_DESC_STRUCT.pack(
@@ -275,9 +340,117 @@ def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> 
         packed_blocks.append(raw_bytes + (b"\x00" * pad_len))
         current_weight_offset += len(raw_bytes) + pad_len
 
-    quant_mode = 4 if use_v4 else (3 if use_v3 else (2 if max_hadamard_block > 0 else int(model_ir.quant_mode or 1)))
+    # v5 Transformer akış bölümü (ağırlık bloğunun hemen ardından 32-bayt hizalı)
+    tf_meta_offset = 0
+    tf_blob = bytearray()
+    if use_v5:
+        tf_meta_offset = _align_up(weights_offset + current_weight_offset, ALIGNMENT_BYTES)
+        tf_blob.extend(bytes(TRANSFORMER_HEADER_STRUCT.size))
+
+        n_blocks = len(model_ir.blocks)
+        blocks_rel = len(tf_blob)
+        blocks_offset = tf_meta_offset + blocks_rel
+        tf_blob.extend(bytes(n_blocks * BLOCK_DESC_STRUCT.size))
+
+        # Blok RMSNorm ağırlıkları (float32[dim])
+        block_norm_offsets: list[tuple[int, int]] = []
+        for blk in model_ir.blocks:
+            attn_off = 0
+            if blk.input_layernorm is not None:
+                tf_blob.extend(bytes((-len(tf_blob)) % 4))
+                attn_off = tf_meta_offset + len(tf_blob)
+                tf_blob.extend(np.ascontiguousarray(blk.input_layernorm.data, dtype="<f4").tobytes())
+            ffn_off = 0
+            if blk.post_attention_layernorm is not None:
+                tf_blob.extend(bytes((-len(tf_blob)) % 4))
+                ffn_off = tf_meta_offset + len(tf_blob)
+                tf_blob.extend(np.ascontiguousarray(blk.post_attention_layernorm.data, dtype="<f4").tobytes())
+            block_norm_offsets.append((attn_off, ffn_off))
+
+        for b_idx, blk in enumerate(model_ir.blocks):
+            attn_off, ffn_off = block_norm_offsets[b_idx]
+            BLOCK_DESC_STRUCT.pack_into(
+                tf_blob,
+                blocks_rel + b_idx * BLOCK_DESC_STRUCT.size,
+                int(blk.q_proj),
+                int(blk.k_proj),
+                int(blk.v_proj),
+                int(blk.o_proj),
+                int(blk.gate_proj),
+                int(blk.up_proj),
+                int(blk.down_proj),
+                int(attn_off),
+                int(ffn_off),
+                1 if int(blk.down_proj) in down_proj_ids else 0,
+            )
+
+        final_norm_offset = 0
+        if model_ir.final_norm is not None:
+            tf_blob.extend(bytes((-len(tf_blob)) % 4))
+            final_norm_offset = tf_meta_offset + len(tf_blob)
+            tf_blob.extend(np.ascontiguousarray(model_ir.final_norm.data, dtype="<f4").tobytes())
+
+        tf_flags = 0
+        if down_proj_ids:
+            tf_flags |= TF_FLAG_SPARSE_DOWN_COLMAJOR
+
+        embed_scales_offset = 0
+        embed_data_offset = 0
+        if model_ir.embed_tokens is not None:
+            emb_q, emb_s = quantize_rows_int8(model_ir.embed_tokens.data)
+            tf_blob.extend(bytes((-len(tf_blob)) % 4))
+            embed_scales_offset = tf_meta_offset + len(tf_blob)
+            tf_blob.extend(emb_s.tobytes())
+            tf_blob.extend(bytes((-len(tf_blob)) % ALIGNMENT_BYTES))
+            embed_data_offset = tf_meta_offset + len(tf_blob)
+            tf_blob.extend(emb_q.tobytes())
+            tf_flags |= TF_FLAG_EMBED_INT8
+
+        lm_scales_offset = 0
+        lm_data_offset = 0
+        tied = bool(model_ir.tie_word_embeddings) or (model_ir.lm_head is None and model_ir.embed_tokens is not None)
+        if tied and embed_data_offset != 0:
+            tf_flags |= TF_FLAG_TIED_EMBED | TF_FLAG_LM_HEAD_INT8
+            lm_scales_offset = embed_scales_offset
+            lm_data_offset = embed_data_offset
+        elif model_ir.lm_head is not None:
+            lm_q, lm_s = quantize_rows_int8(model_ir.lm_head.data)
+            tf_blob.extend(bytes((-len(tf_blob)) % 4))
+            lm_scales_offset = tf_meta_offset + len(tf_blob)
+            tf_blob.extend(lm_s.tobytes())
+            tf_blob.extend(bytes((-len(tf_blob)) % ALIGNMENT_BYTES))
+            lm_data_offset = tf_meta_offset + len(tf_blob)
+            tf_blob.extend(lm_q.tobytes())
+            tf_flags |= TF_FLAG_LM_HEAD_INT8
+
+        n_heads_eff = max(1, int(model_ir.n_heads))
+        head_dim_eff = int(model_ir.head_dim) if model_ir.head_dim > 0 else (int(model_ir.dim) // n_heads_eff)
+        n_kv_eff = int(model_ir.n_kv_heads) if model_ir.n_kv_heads > 0 else n_heads_eff
+
+        TRANSFORMER_HEADER_STRUCT.pack_into(
+            tf_blob,
+            0,
+            n_blocks,
+            n_kv_eff,
+            head_dim_eff,
+            int(model_ir.vocab_size),
+            int(model_ir.dim),
+            int(model_ir.hidden_dim),
+            float(model_ir.rms_norm_eps),
+            float(model_ir.rope_theta),
+            int(tf_flags),
+            int(blocks_offset),
+            int(final_norm_offset),
+            int(embed_scales_offset),
+            int(embed_data_offset),
+            int(lm_scales_offset),
+            int(lm_data_offset),
+            0,
+        )
+
+    quant_mode = 5 if use_v5 else (4 if use_v4 else (3 if use_v3 else (2 if max_hadamard_block > 0 else int(model_ir.quant_mode or 1))))
     reserved_bytes = (
-        RESERVED_V3_STRUCT.pack(group_size_v3, bias_offset, residual_offset, smooth_offset, 0)
+        RESERVED_V3_STRUCT.pack(group_size_v3, bias_offset, residual_offset, smooth_offset, tf_meta_offset)
         if use_v3
         else (b"\x00" * 20)
     )
@@ -319,8 +492,13 @@ def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> 
             f.write(b"\x00" * pre_weights_pad)
         for block in packed_blocks:
             f.write(block)
+        if use_v5:
+            pad_to_tf = tf_meta_offset - f.tell()
+            if pad_to_tf > 0:
+                f.write(b"\x00" * pad_to_tf)
+            f.write(tf_blob)
 
-    total_size = weights_offset + current_weight_offset
+    total_size = (tf_meta_offset + len(tf_blob)) if use_v5 else (weights_offset + current_weight_offset)
     return {
         "total_bytes": total_size,
         "header_bytes": HEADER_STRUCT.size,
@@ -330,6 +508,8 @@ def export_nodus_binary(model_ir: ModelIR, out_path: str | os.PathLike[str]) -> 
         "layer_desc_bytes": len(layer_descs_bytes),
         "weights_offset": weights_offset,
         "weights_bytes": current_weight_offset,
+        "transformer_meta_offset": tf_meta_offset,
+        "transformer_meta_bytes": len(tf_blob),
         "n_layers": n_layers,
         "format_version": format_version,
         "group_size": group_size_v3,

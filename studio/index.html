@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nodus Studio — C99 Model Test Arayüzü</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --panel: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --blue: #58a6ff;
+      --warn: #d29922;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg); color: var(--text); display: flex; flex-direction: column; height: 100vh;
+    }
+    header {
+      padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    header h1 { margin: 0; font-size: 16px; letter-spacing: 0.4px; }
+    header .meta { font-size: 12px; color: var(--muted); }
+    main { display: flex; flex: 1; overflow: hidden; }
+    aside {
+      width: 340px; border-right: 1px solid var(--border); background: var(--panel);
+      display: flex; flex-direction: column; padding: 14px; gap: 10px; overflow-y: auto;
+    }
+    .scan-row { display: flex; gap: 6px; }
+    input, textarea, button {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 8px 10px; font-size: 13px; font-family: inherit;
+    }
+    input:focus, textarea:focus { outline: none; border-color: var(--blue); }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: #238636; border-color: #2ea043; }
+    button.primary:hover { background: #2ea043; }
+    .model-card {
+      padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+      cursor: pointer; background: var(--bg); transition: border-color 0.15s;
+    }
+    .model-card:hover { border-color: var(--blue); }
+    .model-card.active { border-color: var(--accent); background: #13221a; }
+    .model-title { font-weight: 600; font-size: 13px; margin-bottom: 6px; word-break: break-all; }
+    .badges { display: flex; flex-wrap: wrap; gap: 5px; }
+    .badge {
+      font-size: 11px; padding: 2px 6px; border-radius: 999px;
+      background: #21262d; color: var(--muted); border: 1px solid var(--border);
+    }
+    .badge.llm { color: var(--blue); border-color: #1f6feb; }
+    .badge.ok { color: var(--accent); border-color: #238636; }
+    .badge.warn { color: var(--warn); border-color: #9e6a03; }
+    section.workspace {
+      flex: 1; padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 16px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px;
+    }
+    .card h2 { margin: 0 0 12px 0; font-size: 14px; color: var(--blue); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+    .stat {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+    }
+    .stat .label { font-size: 11px; color: var(--muted); }
+    .stat .val { font-size: 16px; font-weight: 700; margin-top: 4px; }
+    .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 12px 0; }
+    label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+    pre {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow-x: auto; font-size: 12px; line-height: 1.5; margin: 0;
+    }
+    .empty { color: var(--muted); text-align: center; margin-top: 80px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Nodus Studio — Native C99 Runner</h1>
+    <div class="meta" id="sys-meta">Yükleniyor...</div>
+  </header>
+  <main>
+    <aside>
+      <div class="scan-row">
+        <input id="scan-path" placeholder="Klasör ekle (.nodus tara)" style="flex:1" />
+        <button onclick="scanDir()">Tara</button>
+      </div>
+      <div id="model-list"></div>
+    </aside>
+    <section class="workspace" id="workspace">
+      <div class="empty">Soldan bir <code>.nodus</code> modeli seç veya klasör tara.</div>
+    </section>
+  </main>
+
+  <script>
+    let models = [];
+    let selected = null;
+
+    function fmtBytes(b) {
+      if (b < 1024) return b + " B";
+      if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+      return (b / 1048576).toFixed(2) + " MB";
+    }
+
+    async function loadModels() {
+      const res = await fetch("/api/models");
+      const data = await res.json();
+      document.getElementById("sys-meta").textContent = `${data.platform} • ${data.models.length} model`;
+      models = data.models;
+      renderList();
+      if (models.length && !selected) selectModel(0);
+    }
+
+    async function scanDir() {
+      const p = document.getElementById("scan-path").value.trim();
+      const res = await fetch("/api/scan", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: p })
+      });
+      const data = await res.json();
+      if (data.error) return alert(data.error);
+      models = data.models;
+      renderList();
+    }
+
+    function renderList() {
+      const el = document.getElementById("model-list");
+      if (!models.length) {
+        el.innerHTML = `<div style="color:var(--muted);font-size:12px;padding:8px;">Henüz .nodus modeli bulunamadı.</div>`;
+        return;
+      }
+      el.innerHTML = models.map((m, i) => `
+        <div class="model-card ${selected && selected.path === m.path ? "active" : ""}" onclick="selectModel(${i})">
+          <div class="model-title">${m.name}</div>
+          <div class="badges">
+            <span class="badge ${m.kind === "llm_v5" ? "llm" : ""}">v${m.version} ${m.kind === "llm_v5" ? "LLM" : "MLP"}</span>
+            <span class="badge">${fmtBytes(m.file_size_bytes)}</span>
+            <span class="badge ${m.fits_esp32_320kb ? "ok" : "warn"}">SRAM ${fmtBytes(m.sram_bytes)}</span>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function selectModel(idx) {
+      selected = models[idx];
+      renderList();
+      const ws = document.getElementById("workspace");
+      const specs = `
+        <div class="card">
+          <h2>${selected.name}</h2>
+          <div class="grid">
+            <div class="stat"><div class="label">Format</div><div class="val">v${selected.version} (${selected.kind})</div></div>
+            <div class="stat"><div class="label">Dosya Boyutu</div><div class="val">${fmtBytes(selected.file_size_bytes)}</div></div>
+            <div class="stat"><div class="label">Statik SRAM</div><div class="val">${fmtBytes(selected.sram_bytes)}</div></div>
+            <div class="stat"><div class="label">ESP32 (320 KB)</div><div class="val" style="color:${selected.fits_esp32_320kb ? 'var(--accent)' : 'var(--warn)'}">${selected.fits_esp32_320kb ? 'Sığar' : 'Üstü'}</div></div>
+            <div class="stat"><div class="label">Boyut / Katman</div><div class="val">${selected.dim} / ${selected.n_blocks || selected.n_layers}</div></div>
+            <div class="stat"><div class="label">Sözlük / Grup</div><div class="val">${selected.vocab_size} / g=${selected.group_size || 'row'}</div></div>
+          </div>
+        </div>
+      `;
+
+      if (selected.kind === "llm_v5") {
+        ws.innerHTML = specs + `
+          <div class="card">
+            <h2>Canlı C99 Demand-Paged LLM Testi</h2>
+            <label>Prompt veya Token ID'leri (${selected.has_tokenizer ? 'tokenizer.json bulundu' : 'token ID: örn. 5 19 42'})
+              <textarea id="llm-prompt" rows="2">5 19 42 7</textarea>
+            </label>
+            <div class="controls">
+              <label>Aktif FFN Nöron Oranı: <strong id="ratio-lbl">35%</strong>
+                <input id="llm-ratio" type="range" min="0.1" max="1.0" step="0.05" value="0.35"
+                       oninput="document.getElementById('ratio-lbl').textContent = Math.round(this.value*100) + '%'" />
+              </label>
+              <label>Üretilecek Token Sayısı
+                <input id="llm-tokens" type="number" min="1" max="64" value="8" />
+              </label>
+              <label>Erken Çıkış Eşiği (0 = kapalı)
+                <input id="llm-exit" type="number" min="0" max="0.5" step="0.01" value="0" />
+              </label>
+            </div>
+            <button class="primary" onclick="runLLM()">C99 Motorunda Çalıştır</button>
+          </div>
+          <div class="card" id="result-card" style="display:none;"></div>
+        `;
+      } else {
+        ws.innerHTML = specs + `
+          <div class="card">
+            <h2>Canlı C99 MLP Testi (Giriş: ${selected.first_in_features} → Çıkış: ${selected.last_out_features})</h2>
+            <label>Giriş Vektörü (virgülle ayrılmış float; boş bırakılırsa otomatik örnek üretilir)
+              <textarea id="mlp-input" rows="3" placeholder="Boş bırak → rastgele örnek sensör vektörü"></textarea>
+            </label>
+            <div style="margin-top:10px;">
+              <button class="primary" onclick="runMLP()">C99 Motorunda Çalıştır</button>
+            </div>
+          </div>
+          <div class="card" id="result-card" style="display:none;"></div>
+        `;
+      }
+    }
+
+    async function runLLM() {
+      const card = document.getElementById("result-card");
+      card.style.display = "block";
+      card.innerHTML = "C99 motoru çalışıyor...";
+      const res = await fetch("/api/run/llm", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          path: selected.path,
+          prompt: document.getElementById("llm-prompt").value,
+          ffn_active_ratio: parseFloat(document.getElementById("llm-ratio").value),
+          max_new_tokens: parseInt(document.getElementById("llm-tokens").value, 10),
+          early_exit_delta_tol: parseFloat(document.getElementById("llm-exit").value)
+        })
+      });
+      const d = await res.json();
+      if (d.error) { card.innerHTML = `<pre style="color:var(--danger)">${d.error}</pre>`; return; }
+      const t = d.telemetry;
+      card.innerHTML = `
+        <h2>C99 Çıktısı & Donanım Telemetrisi</h2>
+        <div class="grid" style="margin-bottom:12px;">
+          <div class="stat"><div class="label">Diskten Okunan</div><div class="val">${fmtBytes(t.storage_bytes_read)}</div></div>
+          <div class="stat"><div class="label">I/O Tasarrufu</div><div class="val" style="color:var(--accent)">%${t.io_reduction_pct}</div></div>
+          <div class="stat"><div class="label">Atlanan FFN Nöronu</div><div class="val" style="color:var(--accent)">%${t.ffn_skip_pct}</div></div>
+          <div class="stat"><div class="label">Kullanılan SRAM</div><div class="val">${fmtBytes(t.sram_used_bytes)}</div></div>
+          <div class="stat"><div class="label">Hız</div><div class="val">${t.tokens_per_sec} tok/s</div></div>
+          <div class="stat"><div class="label">Adım Süresi</div><div class="val">${t.ms_per_token} ms</div></div>
+        </div>
+        <pre>${JSON.stringify({ generated_text: d.generated_text, generated_token_ids: d.generated_token_ids, prompt_token_ids: d.prompt_token_ids }, null, 2)}</pre>
+      `;
+    }
+
+    async function runMLP() {
+      const card = document.getElementById("result-card");
+      card.style.display = "block";
+      card.innerHTML = "C99 motoru çalışıyor...";
+      const raw = document.getElementById("mlp-input").value.trim();
+      const input = raw ? raw.split(/[\s,]+/).map(Number) : null;
+      const res = await fetch("/api/run/mlp", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: selected.path, input })
+      });
+      const d = await res.json();
+      if (d.error) { card.innerHTML = `<pre style="color:var(--danger)">${d.error}</pre>`; return; }
+      card.innerHTML = `
+        <h2>C99 MLP Sonucu</h2>
+        <div class="grid" style="margin-bottom:12px;">
+          <div class="stat"><div class="label">Tahmin (Argmax)</div><div class="val" style="color:var(--accent)">Sınıf #${d.argmax}</div></div>
+          <div class="stat"><div class="label">Gecikme (C99)</div><div class="val">${d.latency_us} µs</div></div>
+          <div class="stat"><div class="label">SRAM</div><div class="val">${fmtBytes(d.sram_bytes)}</div></div>
+        </div>
+        <pre>${JSON.stringify({ output: d.output.map(v => Number(v.toFixed(5))) }, null, 2)}</pre>
+      `;
+    }
+
+    loadModels();
+  </script>
+</body>
+</html>

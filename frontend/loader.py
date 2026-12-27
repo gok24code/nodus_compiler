@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 import numpy as np
 
-from .ir import LayerIR, ModelIR, TensorIR
+from .ir import LayerIR, ModelIR, TensorIR, TransformerBlockIR
 
 _SAFETENSORS_DTYPE_MAP: dict[str, tuple[np.dtype, int]] = {
     "F64": (np.dtype("<f8"), 8),
@@ -33,6 +33,13 @@ _LM_HEAD_KEYS = (
     "lm_head",
     "lm_head.weight",
     "output.weight",
+)
+
+_FINAL_NORM_KEYS = (
+    "model.norm.weight",
+    "norm.weight",
+    "transformer.ln_f.weight",
+    "final_layernorm.weight",
 )
 
 
@@ -362,28 +369,30 @@ def _load_onnx_raw(file_path: Path) -> tuple[dict[str, np.ndarray], list[dict]]:
 
 def prune_vocabulary_tensor(
     arr: np.ndarray,
-    max_vocab: int,
+    max_vocab: int | None,
     keep_token_ids: list[int] | None = None,
     vocab_axis: int = 0,
 ) -> tuple[np.ndarray, int]:
     """
     Embedding veya LM-head tensörünü max_vocab satırına/sütununa budar.
+    max_vocab <= 0 veya None ise budama yapılmaz.
     Dönüş: (budanmış_tensör, orijinal_sözlük_boyutu)
     """
     orig_vocab = int(arr.shape[vocab_axis])
+    limit = orig_vocab if (max_vocab is None or max_vocab <= 0) else int(max_vocab)
     if keep_token_ids is not None:
-        valid_ids = [idx for idx in keep_token_ids if 0 <= idx < orig_vocab][:max_vocab]
+        valid_ids = [idx for idx in keep_token_ids if 0 <= idx < orig_vocab][:limit]
         if not valid_ids:
             raise ValueError("keep_token_ids geçerli token indeksi içermiyor.")
         pruned = np.take(arr, valid_ids, axis=vocab_axis).copy()
         return pruned, orig_vocab
 
-    if orig_vocab <= max_vocab:
+    if orig_vocab <= limit:
         return arr.copy(), orig_vocab
 
     if vocab_axis == 0:
-        return arr[:max_vocab].copy(), orig_vocab
-    return arr[:, :max_vocab].copy(), orig_vocab
+        return arr[:limit].copy(), orig_vocab
+    return arr[:, :limit].copy(), orig_vocab
 
 
 _SUBLAYER_ORDER = (
@@ -430,10 +439,97 @@ def _extract_special_tensor(
     return None, None
 
 
+def _detect_transformer_blocks(
+    layers_ir: list[LayerIR],
+    tensors: dict[str, np.ndarray],
+) -> list[TransformerBlockIR]:
+    """
+    Llama / Qwen2 / SmolLM2 / Mistral tarzı decoder bloklarını (q/k/v/o/gate/up/down + RMSNorm)
+    katman adlarından otomatik tespit eder.
+    """
+    role_aliases = {
+        "q_proj": "q_proj",
+        "wq": "q_proj",
+        "k_proj": "k_proj",
+        "wk": "k_proj",
+        "v_proj": "v_proj",
+        "wv": "v_proj",
+        "o_proj": "o_proj",
+        "wo": "o_proj",
+        "gate_proj": "gate_proj",
+        "w1": "gate_proj",
+        "up_proj": "up_proj",
+        "w3": "up_proj",
+        "down_proj": "down_proj",
+        "w2": "down_proj",
+    }
+    block_map: dict[int, dict[str, int]] = {}
+    block_prefixes: dict[int, str] = {}
+
+    for layer in layers_ir:
+        name = layer.weight.name
+        m = re.search(r"((?:model\.)?layers\.(\d+))\.", name)
+        if not m:
+            continue
+        prefix = m.group(1)
+        blk_id = int(m.group(2))
+        lower = name.lower()
+        matched_role = None
+        for alias, role in role_aliases.items():
+            if f".{alias}." in lower or lower.endswith(f".{alias}"):
+                matched_role = role
+                break
+        if matched_role is None:
+            continue
+        block_map.setdefault(blk_id, {})[matched_role] = int(layer.layer_id)
+        block_prefixes[blk_id] = prefix
+
+    required = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+    blocks: list[TransformerBlockIR] = []
+    for blk_id in sorted(block_map.keys()):
+        roles = block_map[blk_id]
+        if not all(r in roles for r in required):
+            continue
+        prefix = block_prefixes[blk_id]
+        in_norm = None
+        for cand in (
+            f"{prefix}.input_layernorm.weight",
+            f"{prefix}.attention_norm.weight",
+            f"{prefix}.ln_1.weight",
+        ):
+            if cand in tensors and tensors[cand].ndim == 1:
+                in_norm = TensorIR(name=cand, data=np.asarray(tensors[cand], dtype=np.float32), scale=1.0, dtype="fp32")
+                break
+        post_norm = None
+        for cand in (
+            f"{prefix}.post_attention_layernorm.weight",
+            f"{prefix}.ffn_norm.weight",
+            f"{prefix}.ln_2.weight",
+        ):
+            if cand in tensors and tensors[cand].ndim == 1:
+                post_norm = TensorIR(name=cand, data=np.asarray(tensors[cand], dtype=np.float32), scale=1.0, dtype="fp32")
+                break
+        blocks.append(
+            TransformerBlockIR(
+                block_id=len(blocks),
+                q_proj=roles["q_proj"],
+                k_proj=roles["k_proj"],
+                v_proj=roles["v_proj"],
+                o_proj=roles["o_proj"],
+                gate_proj=roles["gate_proj"],
+                up_proj=roles["up_proj"],
+                down_proj=roles["down_proj"],
+                input_layernorm=in_norm,
+                post_attention_layernorm=post_norm,
+            )
+        )
+    return blocks
+
+
 def _build_ir_from_tensors(
     tensors: dict[str, np.ndarray],
     config: dict | None,
-    max_vocab: int,
+    max_vocab: int | None,
     keep_token_ids: list[int] | None,
     default_arch: str = "nodus_model",
     weight_order: list[tuple[str, str | None, bool]] | None = None,
@@ -542,6 +638,31 @@ def _build_ir_from_tensors(
     if original_vocab == 0:
         original_vocab = vocab_size
 
+    blocks = _detect_transformer_blocks(layers_ir, tensors)
+
+    final_norm_ir: TensorIR | None = None
+    fn_key, fn_arr = _extract_special_tensor(tensors, _FINAL_NORM_KEYS)
+    if fn_arr is not None and fn_arr.ndim == 1:
+        final_norm_ir = TensorIR(
+            name=fn_key or "model.norm.weight",
+            data=np.asarray(fn_arr, dtype=np.float32),
+            scale=1.0,
+            dtype="fp32",
+        )
+
+    head_dim = int(cfg.get("head_dim", dim // max(1, n_heads)))
+    n_kv_heads = int(cfg.get("n_kv_heads", cfg.get("num_key_value_heads", 0)))
+    if n_kv_heads <= 0:
+        if blocks and head_dim > 0:
+            k_layer = layers_ir[blocks[0].k_proj]
+            n_kv_heads = max(1, int(k_layer.out_features) // head_dim)
+        else:
+            n_kv_heads = n_heads
+
+    rms_norm_eps = float(cfg.get("rms_norm_eps", cfg.get("layer_norm_eps", 1e-6)))
+    rope_theta = float(cfg.get("rope_theta", 10000.0))
+    tie_word_embeddings = bool(cfg.get("tie_word_embeddings", lm_ir is None and embed_ir is not None))
+
     return ModelIR(
         arch=arch,
         dim=dim,
@@ -555,6 +676,13 @@ def _build_ir_from_tensors(
         original_vocab_size=original_vocab,
         embed_tokens=embed_ir,
         lm_head=lm_ir,
+        n_kv_heads=n_kv_heads,
+        head_dim=head_dim,
+        rms_norm_eps=rms_norm_eps,
+        rope_theta=rope_theta,
+        tie_word_embeddings=tie_word_embeddings,
+        final_norm=final_norm_ir,
+        blocks=blocks,
     )
 
 

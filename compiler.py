@@ -9,13 +9,14 @@ import numpy as np
 
 from backend.bit_packer import export_nodus_binary
 from backend.c99_codegen import generate_c_model_header
-from backend.memory_planner import compute_arena_plan
+from backend.memory_planner import compute_arena_plan, compute_paged_sram_plan
 from frontend.ir import ModelIR
 from frontend.loader import load_model_to_ir
 from nodus_math.core.gptq_ternary import (
     evaluate_cosine_similarity,
     rehabilitate_and_quantize_layer,
 )
+from nodus_math.core.transformer_calib import collect_transformer_calibration_activations
 from simulator.bit_accurate import NodusSimulator
 
 
@@ -23,6 +24,8 @@ from simulator.bit_accurate import NodusSimulator
 class CompileConfig:
     max_vocab: int = 4096
     max_sram_bytes: int = 262144  # 256 KB varsayılan MCU SRAM sınırı
+    max_seq_len: int | None = None
+    weight_slab_bytes: int = 4096
     hadamard_block_size: int | None = None  # None = otomatik, 0 = kapalı
     enable_smoothquant: bool = False
     smooth_alpha: float = 0.5
@@ -32,6 +35,7 @@ class CompileConfig:
     per_row_scales: bool = True
     group_size: int | None = None
     salient_ratio: float = 0.0
+    sparse_ffn_layout: bool = True
     verify_bit_accurate: bool = True
     symbol_prefix: str = "nodus"
     keep_token_ids: list[int] | None = None
@@ -84,30 +88,58 @@ def compile_model_ir(
     out_dir: str | os.PathLike[str],
     config: CompileConfig | None = None,
     calibration_inputs: np.ndarray | dict[str, np.ndarray] | None = None,
+    calibration_tokens: np.ndarray | None = None,
 ) -> CompileReport:
     """
     ModelIR üzerinde tam Nodus derleme hattını çalıştırır:
-      1. Katman-bazlı rehabilitasyon (Hadamard rotasyonu + Hessian GPTQ 1.58-bit)
-      2. Statik SRAM tensor_arena bellek planlaması ve sınır kontrolü
-      3. 2-bit ağırlık paketleme ve 32-bayt hizalı .nodus ikili dosyası ihracı
-      4. MCU Flash gömülü C99 .h başlık dosyası üretimi
-      5. Bit-accurate donanım simülatörü ile doğrulama
+      1. Transformer ise gerçek ileri yayılım (RMSNorm + RoPE + GQA + SwiGLU) kalibrasyonu
+      2. Katman-bazlı rehabilitasyon (Hadamard rotasyonu + Hessian GPTQ 1.58-bit)
+      3. Statik SRAM (veya v5 Demand-Paged Streaming SRAM) bellek planlaması ve sınır kontrolü
+      4. 2-bit ağırlık paketleme ve 32-bayt hizalı .nodus ikili dosyası ihracı (v1–v5)
+      5. MCU Flash gömülü C99 .h başlık dosyası üretimi
+      6. Bit-accurate donanım simülatörü ile doğrulama
     """
     cfg = config or CompileConfig()
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    # 1. SRAM bütçesini erken doğrula (uygun değilse MemoryError fırlat)
-    arena_plan = compute_arena_plan(model_ir, cfg.max_sram_bytes)
+    # 1. SRAM bütçesini erken doğrula (Transformer için paged streaming planı, MLP için düz arena)
+    if model_ir.is_transformer:
+        arena_plan = compute_paged_sram_plan(
+            model_ir,
+            max_sram_bytes=cfg.max_sram_bytes,
+            max_seq_len=cfg.max_seq_len,
+            weight_slab_bytes=cfg.weight_slab_bytes,
+        )
+    else:
+        arena_plan = compute_arena_plan(model_ir, cfg.max_sram_bytes)
 
     rng = np.random.default_rng(cfg.seed)
+
+    # Transformer modellerinde gerçek ileri yayılım kalibrasyon aktivasyonlarını topla
+    resolved_calib: np.ndarray | dict[str, np.ndarray] | None = calibration_inputs
+    if model_ir.is_transformer and model_ir.embed_tokens is not None and not isinstance(calibration_inputs, dict):
+        if calibration_tokens is not None:
+            tok_seq = np.asarray(calibration_tokens, dtype=np.int64)
+        else:
+            seq_len_c = min(32, max(8, int(model_ir.seq_len)))
+            vocab_c = max(1, int(model_ir.embed_tokens.data.shape[0]))
+            tok_seq = rng.integers(0, vocab_c, size=(4, seq_len_c), dtype=np.int64)
+        resolved_calib = collect_transformer_calibration_activations(model_ir, tok_seq)
+
+    down_proj_ids = (
+        {int(blk.down_proj) for blk in model_ir.blocks}
+        if (model_ir.is_transformer and cfg.sparse_ffn_layout)
+        else set()
+    )
+
     fp32_weight_bytes = 0
     fp32_originals: list[tuple[np.ndarray, np.ndarray | None, np.ndarray]] = []
     layer_reports: list[dict] = []
 
     running_acts: np.ndarray | None = None
-    if isinstance(calibration_inputs, np.ndarray):
-        arr = np.asarray(calibration_inputs, dtype=np.float64)
+    if isinstance(resolved_calib, np.ndarray):
+        arr = np.asarray(resolved_calib, dtype=np.float64)
         running_acts = arr[None, :] if arr.ndim == 1 else arr
 
     # 2. Rehabilitasyon + 1.58-bit GPTQ kuantalama
@@ -118,15 +150,19 @@ def compile_model_ir(
         X_calib = _resolve_layer_calibration(
             layer.weight.name,
             layer.in_features,
-            calibration_inputs,
+            resolved_calib,
             running_acts,
             rng,
         )
 
+        # Sparse FFN sütun-sıralı down_proj için Hadamard rotasyonu kapatılır (aktif nöron atlamasını korumak için)
+        layer_hblock = 0 if int(layer.layer_id) in down_proj_ids else cfg.hadamard_block_size
+        layer_salient = 0.0 if int(layer.layer_id) in down_proj_ids else cfg.salient_ratio
+
         rehab = rehabilitate_and_quantize_layer(
             W_fp32,
             X_calib=X_calib,
-            hadamard_block_size=cfg.hadamard_block_size,
+            hadamard_block_size=layer_hblock,
             enable_smoothquant=cfg.enable_smoothquant,
             smooth_alpha=cfg.smooth_alpha,
             damp_percent=cfg.damp_percent,
@@ -134,7 +170,7 @@ def compile_model_ir(
             actorder=cfg.actorder,
             per_row=cfg.per_row_scales,
             group_size=cfg.group_size,
-            salient_ratio=cfg.salient_ratio,
+            salient_ratio=layer_salient,
         )
 
         layer.salient_indices = rehab.salient_indices
@@ -199,7 +235,11 @@ def compile_model_ir(
 
     # 3. 2-bit paketleme ve .nodus binary üretimi
     nodus_bin_path = out_path / f"{cfg.symbol_prefix}_model.nodus"
-    pack_info = export_nodus_binary(model_ir, nodus_bin_path)
+    pack_info = export_nodus_binary(
+        model_ir,
+        nodus_bin_path,
+        sparse_down_col_major=cfg.sparse_ffn_layout,
+    )
 
     # 4. C99 MCU Flash header üretimi
     c_header_path = out_path / f"{cfg.symbol_prefix}_model.h"
@@ -253,6 +293,7 @@ def compile_model(
     out_dir: str | os.PathLike[str],
     config: CompileConfig | None = None,
     calibration_inputs: np.ndarray | dict[str, np.ndarray] | None = None,
+    calibration_tokens: np.ndarray | None = None,
 ) -> CompileReport:
     """
     Diskteki .safetensors klasörünü/dosyasını veya .onnx modelini okuyup uçtan uca
@@ -269,6 +310,7 @@ def compile_model(
         out_dir=out_dir,
         config=cfg,
         calibration_inputs=calibration_inputs,
+        calibration_tokens=calibration_tokens,
     )
 
 
@@ -279,7 +321,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", required=True, help="Model klasörü, .safetensors veya .onnx dosyası")
     parser.add_argument("--out-dir", required=True, help=".nodus ve .h çıktı dizini")
     parser.add_argument("--sram", type=int, default=262144, help="Hedef MCU SRAM bütçesi (bayt)")
-    parser.add_argument("--max-vocab", type=int, default=4096, help="Sözlük budama sınırı")
+    parser.add_argument("--max-seq-len", type=int, default=None, help="v5 paged KV-cache bağlam uzunluğu")
+    parser.add_argument("--weight-slab", type=int, default=4096, help="v5 SRAM ağırlık akış tamponu boyutu (bayt)")
+    parser.add_argument("--max-vocab", type=int, default=4096, help="Sözlük budama sınırı (0 = budama yok)")
     parser.add_argument(
         "--hadamard-block",
         type=int,
@@ -294,25 +338,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--group-size", type=int, default=None, help="Grup başına ölçek boyutu (v3)")
     parser.add_argument("--salient-ratio", type=float, default=0.0, help="2. artık düzlem salient sütun oranı")
-    parser.add_argument("--calibration", default=None, help="Kalibrasyon aktivasyonları (.npy)")
+    parser.add_argument("--no-sparse-down", action="store_true", help="v5 down_proj sütun-sıralı sparse düzenini kapat")
+    parser.add_argument("--calibration", default=None, help="Kalibrasyon aktivasyonları (.npy veya .npz)")
+    parser.add_argument("--calibration-tokens", default=None, help="Transformer kalibrasyon token ID'leri (.npy)")
     parser.add_argument("--prefix", default="nodus", help="Üretilen C sembol öneki")
     parser.add_argument("--no-verify", action="store_true", help="Bit-accurate simülasyonu atla")
     parser.add_argument("--json", action="store_true", help="Raporu JSON olarak yazdır")
 
     args = parser.parse_args(argv)
 
-    calib = np.load(args.calibration) if args.calibration else None
+    calib = None
+    if args.calibration:
+        loaded = np.load(args.calibration)
+        if isinstance(loaded, np.lib.npyio.NpzFile):
+            calib = {k: loaded[k] for k in loaded.files}
+        else:
+            calib = loaded
+    calib_tokens = np.load(args.calibration_tokens) if args.calibration_tokens else None
     cfg = CompileConfig(
         max_vocab=args.max_vocab,
         max_sram_bytes=args.sram,
+        max_seq_len=args.max_seq_len,
+        weight_slab_bytes=args.weight_slab,
         hadamard_block_size=args.hadamard_block,
         per_row_scales=(args.scale_mode == "per-row"),
         group_size=args.group_size,
         salient_ratio=args.salient_ratio,
+        sparse_ffn_layout=not args.no_sparse_down,
         verify_bit_accurate=not args.no_verify,
         symbol_prefix=args.prefix,
     )
-    report = compile_model(args.model, args.out_dir, config=cfg, calibration_inputs=calib)
+    report = compile_model(
+        args.model,
+        args.out_dir,
+        config=cfg,
+        calibration_inputs=calib,
+        calibration_tokens=calib_tokens,
+    )
 
     if args.json:
         print(json.dumps(report.__dict__, indent=2))

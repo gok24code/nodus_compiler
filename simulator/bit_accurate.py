@@ -6,16 +6,21 @@ from pathlib import Path
 import numpy as np
 
 from backend.bit_packer import (
+    BLOCK_DESC_STRUCT,
     FORMAT_VERSION,
     FORMAT_VERSION_PER_ROW,
     FORMAT_VERSION_V3,
     FORMAT_VERSION_V4,
+    FORMAT_VERSION_V5,
+    LAYER_FLAG_COL_MAJOR,
+    LAYER_FLAG_HAS_BIAS,
     RESIDUAL_DESC_STRUCT,
     HEADER_STRUCT,
     LAYER_DESC_STRUCT,
     MAGIC_NUMBER,
     RESERVED_V3_STRUCT,
     SUPPORTED_FORMAT_VERSIONS,
+    TRANSFORMER_HEADER_STRUCT,
 )
 
 
@@ -26,13 +31,47 @@ class NodusLayerBinary:
     out_features: int
     gamma: float | np.ndarray
     hadamard_block_size: int
-    packed_weights: np.ndarray  # (out_features, row_bytes) uint8
+    packed_weights: np.ndarray  # (out_features, row_bytes) veya col-major (in_features, col_bytes) uint8
     bias: np.ndarray | None = None
     group_size: int = 0
     salient_indices: np.ndarray | None = None
     residual_weights: np.ndarray | None = None
     residual_scales: np.ndarray | None = None
     smooth_scales: np.ndarray | None = None
+    is_col_major: bool = False
+
+
+@dataclass
+class NodusBlockBinary:
+    q_proj: int
+    k_proj: int
+    v_proj: int
+    o_proj: int
+    gate_proj: int
+    up_proj: int
+    down_proj: int
+    attn_norm: np.ndarray | None = None
+    ffn_norm: np.ndarray | None = None
+    down_is_col_major: bool = False
+
+
+@dataclass
+class NodusTransformerBinary:
+    n_blocks: int
+    n_kv_heads: int
+    head_dim: int
+    vocab_size: int
+    dim: int
+    hidden_dim: int
+    rms_norm_eps: float
+    rope_theta: float
+    flags: int
+    blocks: list[NodusBlockBinary]
+    final_norm: np.ndarray | None = None
+    embed_i8: np.ndarray | None = None
+    embed_scales: np.ndarray | None = None
+    lm_head_i8: np.ndarray | None = None
+    lm_head_scales: np.ndarray | None = None
 
 
 @dataclass
@@ -48,6 +87,7 @@ class NodusBinaryModel:
     hadamard_block_size: int
     layers: list[NodusLayerBinary]
     group_size: int = 0
+    transformer: NodusTransformerBinary | None = None
 
 
 def unpack_byte(byte_val: int) -> tuple[int, int, int, int]:
@@ -406,8 +446,9 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
     bias_offset = 0
     residual_offset = 0
     smooth_offset = 0
-    if version in (FORMAT_VERSION_V3, FORMAT_VERSION_V4):
-        group_size_v3, bias_offset, residual_offset, smooth_offset, _ = RESERVED_V3_STRUCT.unpack_from(_reserved, 0)
+    tf_meta_offset = 0
+    if version in (FORMAT_VERSION_V3, FORMAT_VERSION_V4, FORMAT_VERSION_V5):
+        group_size_v3, bias_offset, residual_offset, smooth_offset, tf_meta_offset = RESERVED_V3_STRUCT.unpack_from(_reserved, 0)
         total_scales = 0
         for in_f, out_f, _, _ in raw_descs:
             n_grp = ((int(in_f) + group_size_v3 - 1) // group_size_v3) if group_size_v3 > 0 else 1
@@ -435,18 +476,28 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
     scale_cursor = 0
     bias_cursor = int(bias_offset)
     for idx, (in_f, out_f, w_off, h_blk) in enumerate(raw_descs):
-        row_bytes = (in_f + 3) // 4
-        n_bytes = out_f * row_bytes
-        start = weights_offset + w_off
-        end = start + n_bytes
-        if end > len(raw):
-            raise ValueError(f"Katman {idx} ağırlık bloğu dosya sonunu aşıyor.")
-        packed = np.frombuffer(raw[start:end], dtype=np.uint8).reshape(out_f, row_bytes).copy()
+        is_col_major = version >= FORMAT_VERSION_V5 and ((int(h_blk) & LAYER_FLAG_COL_MAJOR) != 0)
+        if is_col_major:
+            col_bytes = (out_f + 3) // 4
+            n_bytes = in_f * col_bytes
+            start = weights_offset + w_off
+            end = start + n_bytes
+            if end > len(raw):
+                raise ValueError(f"Katman {idx} ağırlık bloğu dosya sonunu aşıyor.")
+            packed = np.frombuffer(raw[start:end], dtype=np.uint8).reshape(in_f, col_bytes).copy()
+        else:
+            row_bytes = (in_f + 3) // 4
+            n_bytes = out_f * row_bytes
+            start = weights_offset + w_off
+            end = start + n_bytes
+            if end > len(raw):
+                raise ValueError(f"Katman {idx} ağırlık bloğu dosya sonunu aşıyor.")
+            packed = np.frombuffer(raw[start:end], dtype=np.uint8).reshape(out_f, row_bytes).copy()
 
         layer_bias: np.ndarray | None = None
-        if version in (FORMAT_VERSION_V3, FORMAT_VERSION_V4):
+        if version in (FORMAT_VERSION_V3, FORMAT_VERSION_V4, FORMAT_VERSION_V5):
             h_clean = int(h_blk & 0xFFFF)
-            has_bias = (int(h_blk) & (1 << 16)) != 0
+            has_bias = (int(h_blk) & LAYER_FLAG_HAS_BIAS) != 0
             n_grp = ((int(in_f) + group_size_v3 - 1) // group_size_v3) if group_size_v3 > 0 else 1
             count = int(out_f) * n_grp
             layer_slice = all_scales[scale_cursor : scale_cursor + count].astype(np.float32).copy()
@@ -473,7 +524,7 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
             layer_group_size = 0
 
         smooth_scales = None
-        if version == FORMAT_VERSION_V4 and smooth_offset:
+        if version in (FORMAT_VERSION_V4, FORMAT_VERSION_V5) and smooth_offset:
             if smooth_offset % 4 or smooth_offset + n_layers * 4 > weights_offset:
                 raise ValueError("Invalid SmoothQuant table.")
             off = int.from_bytes(raw[smooth_offset + idx * 4:smooth_offset + idx * 4 + 4], "little")
@@ -484,7 +535,7 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
                 if not np.all(np.isfinite(smooth_scales)) or np.any(smooth_scales <= 0):
                     raise ValueError("Invalid SmoothQuant scale values.")
         indices = residual_weights = residual_scales = None
-        if version == FORMAT_VERSION_V4:
+        if version in (FORMAT_VERSION_V4, FORMAT_VERSION_V5):
             if residual_offset < layer_desc_offset + n_layers * LAYER_DESC_STRUCT.size or residual_offset + n_layers * RESIDUAL_DESC_STRUCT.size > weights_offset:
                 raise ValueError("Invalid residual table offset.")
             k, idx_off, scale_off, weight_off = RESIDUAL_DESC_STRUCT.unpack_from(raw, residual_offset + idx * RESIDUAL_DESC_STRUCT.size)
@@ -512,7 +563,86 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
                 residual_weights=residual_weights,
                 residual_scales=residual_scales,
                 smooth_scales=smooth_scales,
+                is_col_major=is_col_major,
             )
+        )
+
+    tf_binary: NodusTransformerBinary | None = None
+    if version == FORMAT_VERSION_V5 and tf_meta_offset != 0:
+        (
+            n_blocks,
+            n_kv_heads,
+            head_dim,
+            tf_vocab,
+            tf_dim,
+            tf_hidden,
+            rms_eps,
+            rope_theta,
+            tf_flags,
+            blocks_off,
+            final_norm_off,
+            emb_sc_off,
+            emb_dt_off,
+            lm_sc_off,
+            lm_dt_off,
+            _res0,
+        ) = TRANSFORMER_HEADER_STRUCT.unpack_from(raw, tf_meta_offset)
+
+        blocks_bin: list[NodusBlockBinary] = []
+        for b_idx in range(n_blocks):
+            q_i, k_i, v_i, o_i, g_i, u_i, d_i, an_off, fn_off, d_cm = BLOCK_DESC_STRUCT.unpack_from(
+                raw, blocks_off + b_idx * BLOCK_DESC_STRUCT.size
+            )
+            attn_norm = np.frombuffer(raw, dtype="<f4", count=tf_dim, offset=an_off).copy() if an_off else None
+            ffn_norm = np.frombuffer(raw, dtype="<f4", count=tf_dim, offset=fn_off).copy() if fn_off else None
+            blocks_bin.append(
+                NodusBlockBinary(
+                    q_proj=int(q_i),
+                    k_proj=int(k_i),
+                    v_proj=int(v_i),
+                    o_proj=int(o_i),
+                    gate_proj=int(g_i),
+                    up_proj=int(u_i),
+                    down_proj=int(d_i),
+                    attn_norm=attn_norm,
+                    ffn_norm=ffn_norm,
+                    down_is_col_major=bool(d_cm),
+                )
+            )
+
+        final_norm = np.frombuffer(raw, dtype="<f4", count=tf_dim, offset=final_norm_off).copy() if final_norm_off else None
+        embed_scales = np.frombuffer(raw, dtype="<f4", count=tf_vocab, offset=emb_sc_off).copy() if emb_sc_off else None
+        embed_i8 = (
+            np.frombuffer(raw, dtype=np.int8, count=tf_vocab * tf_dim, offset=emb_dt_off)
+            .reshape(tf_vocab, tf_dim)
+            .copy()
+            if emb_dt_off
+            else None
+        )
+        lm_scales = np.frombuffer(raw, dtype="<f4", count=tf_vocab, offset=lm_sc_off).copy() if lm_sc_off else None
+        lm_i8 = (
+            np.frombuffer(raw, dtype=np.int8, count=tf_vocab * tf_dim, offset=lm_dt_off)
+            .reshape(tf_vocab, tf_dim)
+            .copy()
+            if lm_dt_off
+            else None
+        )
+        tf_binary = NodusTransformerBinary(
+            n_blocks=int(n_blocks),
+            n_kv_heads=int(n_kv_heads),
+            head_dim=int(head_dim),
+            vocab_size=int(tf_vocab),
+            dim=int(tf_dim),
+            hidden_dim=int(tf_hidden),
+            rms_norm_eps=float(rms_eps),
+            rope_theta=float(rope_theta),
+            flags=int(tf_flags),
+            blocks=blocks_bin,
+            final_norm=final_norm,
+            embed_i8=embed_i8,
+            embed_scales=embed_scales,
+            lm_head_i8=lm_i8,
+            lm_head_scales=lm_scales,
         )
 
     return NodusBinaryModel(
@@ -527,6 +657,7 @@ def load_nodus_binary(path: str | os.PathLike[str]) -> NodusBinaryModel:
         hadamard_block_size=int(hadamard_block_size),
         layers=layers,
         group_size=int(group_size_v3),
+        transformer=tf_binary,
     )
 
 
@@ -554,7 +685,20 @@ class NodusSimulator:
         if layer.hadamard_block_size > 1:
             x_f32 = fwht_f32_hw(x_f32, layer.hadamard_block_size)
         x_q, scale_x = quantize_activation_int8_hw(x_f32)
-        if layer.group_size > 0 and isinstance(layer.gamma, np.ndarray) and layer.gamma.ndim == 2:
+        if layer.is_col_major:
+            W_col = unpack_ternary_matrix(layer.packed_weights, layer.in_features, layer.out_features)
+            W_row = W_col.T.astype(np.float32)
+            x_deq = (x_q.astype(np.float32) * np.float32(scale_x)).astype(np.float32)
+            gamma_arr = np.asarray(layer.gamma, dtype=np.float32)
+            if layer.group_size > 0 and gamma_arr.ndim == 2:
+                out = np.zeros(layer.out_features, dtype=np.float32)
+                for g in range(gamma_arr.shape[1]):
+                    c0 = g * layer.group_size
+                    c1 = min(c0 + layer.group_size, layer.in_features)
+                    out += (W_row[:, c0:c1] @ x_deq[c0:c1]) * gamma_arr[:, g]
+            else:
+                out = ((W_row @ x_deq) * gamma_arr.reshape(-1)).astype(np.float32)
+        elif layer.group_size > 0 and isinstance(layer.gamma, np.ndarray) and layer.gamma.ndim == 2:
             out = matmul_158_grouped_reference(
                 packed_weights=layer.packed_weights,
                 x_q=x_q,
@@ -588,3 +732,144 @@ class NodusSimulator:
         for idx in range(len(self.model.layers)):
             act = self.forward_layer(idx, act)
         return act
+
+
+class NodusPagedTransformerSimulator:
+    """
+    v5 3-katmanlı (CPU <-> SRAM <-> Depolama) demand-paged + sparse FFN
+    Transformer motorunun C99 ile eşdeğer Python referans simülatörü.
+    """
+
+    def __init__(self, binary_model: NodusBinaryModel, max_seq_len: int | None = None):
+        if binary_model.transformer is None:
+            raise ValueError("NodusPagedTransformerSimulator yalnızca v5 Transformer .nodus dosyalarını destekler.")
+        self.model = binary_model
+        self.tf = binary_model.transformer
+        self.layer_sim = NodusSimulator(binary_model)
+        self.max_seq_len = int(max_seq_len or binary_model.seq_len)
+        self.kv_dim = self.tf.n_kv_heads * self.tf.head_dim
+        self.k_cache_i8 = np.zeros((self.tf.n_blocks, self.max_seq_len, self.tf.n_kv_heads, self.tf.head_dim), dtype=np.int8)
+        self.v_cache_i8 = np.zeros_like(self.k_cache_i8)
+        self.k_cache_scales = np.zeros((self.tf.n_blocks, self.max_seq_len, self.tf.n_kv_heads), dtype=np.float32)
+        self.v_cache_scales = np.zeros_like(self.k_cache_scales)
+
+    @classmethod
+    def from_file(cls, path: str | os.PathLike[str], max_seq_len: int | None = None) -> "NodusPagedTransformerSimulator":
+        return cls(load_nodus_binary(path), max_seq_len=max_seq_len)
+
+    def reset_cache(self) -> None:
+        self.k_cache_i8.fill(0)
+        self.v_cache_i8.fill(0)
+        self.k_cache_scales.fill(0.0)
+        self.v_cache_scales.fill(0.0)
+
+    def _select_active(self, vals: np.ndarray, active_ratio: float, min_active: int, gate_thresh: float) -> np.ndarray:
+        n = int(vals.size)
+        if active_ratio >= 1.0 and gate_thresh <= 0.0:
+            return np.arange(n, dtype=np.int32)
+        target_k = int(round(n * active_ratio))
+        target_k = max(min(min_active, n), min(target_k, n))
+        abs_v = np.abs(vals).astype(np.float32)
+        if gate_thresh > 0.0:
+            above = np.flatnonzero(abs_v >= gate_thresh)
+            if above.size >= min_active and above.size < target_k:
+                return above.astype(np.int32)
+        order = np.argsort(-abs_v, kind="stable")[:target_k]
+        return np.sort(order).astype(np.int32)
+
+    def forward_token(
+        self,
+        token_id: int,
+        pos: int,
+        ffn_active_ratio: float = 1.0,
+        ffn_min_active: int = 16,
+        ffn_gate_threshold: float = 0.0,
+    ) -> tuple[np.ndarray, int, dict[str, int | float]]:
+        tf = self.tf
+        n_heads = max(1, self.model.n_heads)
+        kv_mul = n_heads // tf.n_kv_heads
+        inv_sqrt_d = np.float32(1.0 / np.sqrt(float(tf.head_dim)))
+
+        if tf.embed_i8 is not None and tf.embed_scales is not None:
+            x = (tf.embed_i8[token_id].astype(np.float32) * tf.embed_scales[token_id]).astype(np.float32)
+        else:
+            x = np.zeros(tf.dim, dtype=np.float32)
+
+        ffn_total = 0
+        ffn_exec = 0
+        for b_idx, blk in enumerate(tf.blocks):
+            xb = rmsnorm_f32_hw(x, blk.attn_norm, tf.rms_norm_eps)
+            q = self.layer_sim.forward_layer(blk.q_proj, xb)
+            k = self.layer_sim.forward_layer(blk.k_proj, xb)
+            v = self.layer_sim.forward_layer(blk.v_proj, xb)
+
+            q = rope_f32_hw(q, n_heads, tf.head_dim, pos, tf.rope_theta)
+            k = rope_f32_hw(k, tf.n_kv_heads, tf.head_dim, pos, tf.rope_theta)
+            v_heads = v.reshape(tf.n_kv_heads, tf.head_dim)
+
+            for kv_h in range(tf.n_kv_heads):
+                kq, ks = quantize_activation_int8_hw(k[kv_h])
+                vq, vs = quantize_activation_int8_hw(v_heads[kv_h])
+                self.k_cache_i8[b_idx, pos, kv_h] = kq
+                self.v_cache_i8[b_idx, pos, kv_h] = vq
+                self.k_cache_scales[b_idx, pos, kv_h] = ks
+                self.v_cache_scales[b_idx, pos, kv_h] = vs
+
+            attn_out = np.zeros((n_heads, tf.head_dim), dtype=np.float32)
+            for h in range(n_heads):
+                kh_idx = h // kv_mul
+                kh_i8 = self.k_cache_i8[b_idx, : pos + 1, kh_idx].astype(np.float32)
+                ks = self.k_cache_scales[b_idx, : pos + 1, kh_idx]
+                scores = (kh_i8 @ q[h]) * (ks * inv_sqrt_d)
+                probs = softmax_f32_hw(scores)
+                vh_i8 = self.v_cache_i8[b_idx, : pos + 1, kh_idx].astype(np.float32)
+                vs = self.v_cache_scales[b_idx, : pos + 1, kh_idx]
+                attn_out[h] = ((probs * vs)[:, None] * vh_i8).sum(axis=0, dtype=np.float32)
+
+            x = (x + self.layer_sim.forward_layer(blk.o_proj, attn_out.reshape(-1))).astype(np.float32)
+
+            xb2 = rmsnorm_f32_hw(x, blk.ffn_norm, tf.rms_norm_eps)
+            gate = self.layer_sim.forward_layer(blk.gate_proj, xb2)
+            silu_gate = (gate / (np.float32(1.0) + np.exp(-gate))).astype(np.float32)
+            active = self._select_active(silu_gate, ffn_active_ratio, ffn_min_active, ffn_gate_threshold)
+            ffn_total += tf.hidden_dim
+            ffn_exec += int(active.size)
+
+            up_full = self.layer_sim.forward_layer(blk.up_proj, xb2)
+            hb = np.zeros(tf.hidden_dim, dtype=np.float32)
+            hb[active] = (silu_gate[active] * up_full[active]).astype(np.float32)
+
+            down_layer = self.model.layers[blk.down_proj]
+            if down_layer.is_col_major:
+                W_col = unpack_ternary_matrix(down_layer.packed_weights, down_layer.in_features, down_layer.out_features)
+                W_sel = W_col[active].astype(np.float32)  # (K, dim)
+                gamma_arr = np.asarray(down_layer.gamma, dtype=np.float32)
+                if down_layer.group_size > 0 and gamma_arr.ndim == 2:
+                    ffn_out = np.zeros(tf.dim, dtype=np.float32)
+                    g_sz = down_layer.group_size
+                    for g in np.unique(active // g_sz):
+                        mask = (active // g_sz) == g
+                        sub_acc = hb[active[mask]] @ W_sel[mask]
+                        ffn_out += sub_acc * gamma_arr[:, int(g)]
+                else:
+                    ffn_out = ((hb[active] @ W_sel) * gamma_arr.reshape(-1)).astype(np.float32)
+                if down_layer.bias is not None:
+                    ffn_out = (ffn_out + down_layer.bias).astype(np.float32)
+            else:
+                ffn_out = self.layer_sim.forward_layer(blk.down_proj, hb)
+            x = (x + ffn_out).astype(np.float32)
+
+        x_final = rmsnorm_f32_hw(x, tf.final_norm, tf.rms_norm_eps)
+        if tf.lm_head_i8 is not None and tf.lm_head_scales is not None:
+            logits = ((tf.lm_head_i8.astype(np.float32) @ x_final) * tf.lm_head_scales).astype(np.float32)
+        else:
+            logits = np.zeros(tf.vocab_size, dtype=np.float32)
+
+        argmax_tok = int(np.argmax(logits)) if logits.size > 0 else 0
+        stats = {
+            "ffn_neurons_total": ffn_total,
+            "ffn_neurons_executed": ffn_exec,
+            "ffn_neurons_skipped": ffn_total - ffn_exec,
+            "ffn_skip_pct": round(((ffn_total - ffn_exec) / float(max(1, ffn_total))) * 100.0, 2),
+        }
+        return logits, argmax_tok, stats

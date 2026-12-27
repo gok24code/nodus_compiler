@@ -119,7 +119,8 @@ int nodus_init(NodusModel* model, const uint8_t* flash_base_ptr) {
     if (hdr->version != NODUS_FORMAT_VERSION &&
         hdr->version != NODUS_FORMAT_VERSION_V2 &&
         hdr->version != NODUS_FORMAT_VERSION_V3 &&
-        hdr->version != NODUS_FORMAT_VERSION_V4) {
+        hdr->version != NODUS_FORMAT_VERSION_V4 &&
+        hdr->version != NODUS_FORMAT_VERSION_V5) {
         return NODUS_ERR_VERSION;
     }
 
@@ -157,7 +158,7 @@ int nodus_init(NodusModel* model, const uint8_t* flash_base_ptr) {
         }
     }
 
-    if (hdr->version == NODUS_FORMAT_VERSION_V4) {
+    if (hdr->version >= NODUS_FORMAT_VERSION_V4) {
         uint32_t off = nodus_read_u32_le(hdr->reserved + 8u);
         uint32_t i;
         if ((off & 3u) != 0u || off < hdr->layer_desc_offset ||
@@ -715,7 +716,29 @@ int nodus_layer_forward(const NodusModel* model, uint32_t layer_idx,
                 bias_offset += (size_t)k_out;
             }
         }
-        if (g > 0 && g < in_features) {
+        if ((desc->hadamard_block_size & NODUS_V5_FLAG_COL_MAJOR) != 0u) {
+            int col_bytes = (out_features + 3) >> 2;
+            int n_groups = (g > 0 && g < in_features) ? ((in_features + g - 1) / g) : 1;
+            const float* scales = model->scale_table + scale_offset;
+            int j;
+            for (i = 0; i < out_features; ++i) {
+                out[i] = 0.0f;
+            }
+            for (j = 0; j < in_features; ++j) {
+                float x_val = (float)scratch_i8[j] * scale_x;
+                const uint8_t* w_col = w_ptr + (size_t)j * (size_t)col_bytes;
+                int grp = (g > 0 && g < in_features) ? (j / g) : 0;
+                for (i = 0; i < out_features; ++i) {
+                    uint8_t packed = w_col[i >> 2];
+                    uint8_t w = (uint8_t)((packed >> ((i & 3) << 1)) & 0x03u);
+                    if (w == 1u) {
+                        out[i] += x_val * scales[(size_t)i * (size_t)n_groups + (size_t)grp];
+                    } else if (w == 2u) {
+                        out[i] -= x_val * scales[(size_t)i * (size_t)n_groups + (size_t)grp];
+                    }
+                }
+            }
+        } else if (g > 0 && g < in_features) {
             nodus_matmul_158_grouped(
                 out, scratch_i8, w_ptr, in_features, out_features, g,
                 model->scale_table + scale_offset, scale_x
@@ -773,6 +796,1015 @@ int nodus_layer_forward(const NodusModel* model, uint32_t layer_idx,
             out, scratch_i8, w_ptr, in_features, out_features,
             model->scale_table[layer_idx], scale_x
         );
+    }
+
+    return NODUS_OK;
+}
+
+/* =========================================================================
+ * v5 3-Katmanlı MCU Bellek Hiyerarşisi (CPU <-> SRAM <-> Depolama)
+ * ========================================================================= */
+
+static int nodus_mem_storage_read_cb(void* ctx, uint32_t offset, void* dst, size_t len) {
+    const NodusMemStorageCtx* m = (const NodusMemStorageCtx*)ctx;
+    uint8_t* out = (uint8_t*)dst;
+    size_t i;
+    if (m == NULL || m->data == NULL || out == NULL) {
+        return NODUS_ERR_NULL;
+    }
+    if ((size_t)offset > m->size || len > m->size - (size_t)offset) {
+        return NODUS_ERR_IO;
+    }
+    for (i = 0u; i < len; ++i) {
+        out[i] = m->data[(size_t)offset + i];
+    }
+    return NODUS_OK;
+}
+
+void nodus_storage_init_mem(NodusStorage* st, NodusMemStorageCtx* ctx,
+                            const uint8_t* data, size_t size) {
+    if (st == NULL || ctx == NULL) {
+        return;
+    }
+    ctx->data = data;
+    ctx->size = size;
+    st->read_at = nodus_mem_storage_read_cb;
+    st->ctx = ctx;
+    st->bytes_read = 0u;
+    st->read_calls = 0u;
+}
+
+int nodus_storage_read(NodusStorage* st, uint32_t offset, void* dst, size_t len) {
+    int rc;
+    if (st == NULL || st->read_at == NULL || (dst == NULL && len > 0u)) {
+        return NODUS_ERR_NULL;
+    }
+    if (len == 0u) {
+        return NODUS_OK;
+    }
+    rc = st->read_at(st->ctx, offset, dst, len);
+    if (rc == NODUS_OK) {
+        st->bytes_read += (uint64_t)len;
+        st->read_calls += 1u;
+    }
+    return rc;
+}
+
+void nodus_exec_config_default(NodusExecConfig* cfg) {
+    if (cfg == NULL) {
+        return;
+    }
+    cfg->ffn_active_ratio = 1.0f;
+    cfg->ffn_min_active = 16u;
+    cfg->ffn_gate_threshold = 0.0f;
+    cfg->early_exit_delta_tol = 0.0f;
+    cfg->early_exit_min_blocks = 1u;
+}
+
+static size_t nodus_paged_min_slab(uint32_t dim, uint32_t hidden_dim) {
+    uint32_t max_d = (dim > hidden_dim) ? dim : hidden_dim;
+    size_t a = ((size_t)(max_d + 3u) >> 2) + 64u;
+    size_t b = (size_t)dim * sizeof(float);
+    return nodus_align4(a > b ? a : b);
+}
+
+size_t nodus_paged_sram_bytes(const NodusHeader* hdr, const NodusTransformerHeader* tf,
+                              uint32_t max_seq_len, size_t weight_slab_bytes) {
+    size_t dim, hidden_dim, n_heads, n_kv_heads, head_dim, kv_dim, n_blocks, max_d, seq_cap;
+    size_t slab, meta_bytes, act_bytes, kv_data_each, kv_scale_each, kv_total;
+
+    if (hdr == NULL || tf == NULL) {
+        return 0u;
+    }
+    dim = (size_t)tf->dim;
+    hidden_dim = (size_t)tf->hidden_dim;
+    n_heads = (size_t)(hdr->n_heads > 0u ? hdr->n_heads : 1u);
+    n_kv_heads = (size_t)(tf->n_kv_heads > 0u ? tf->n_kv_heads : n_heads);
+    head_dim = (size_t)(tf->head_dim > 0u ? tf->head_dim : (dim / n_heads));
+    kv_dim = n_kv_heads * head_dim;
+    n_blocks = (size_t)(tf->n_blocks > 0u ? tf->n_blocks : 1u);
+    max_d = (dim > hidden_dim) ? dim : hidden_dim;
+    seq_cap = (size_t)(max_seq_len > 0u ? max_seq_len : hdr->seq_len);
+
+    slab = nodus_paged_min_slab(tf->dim, tf->hidden_dim);
+    if (weight_slab_bytes > slab) {
+        slab = nodus_align4(weight_slab_bytes);
+    }
+
+    meta_bytes = nodus_align4((size_t)hdr->n_layers * sizeof(NodusLayerIndex))
+               + nodus_align4(n_blocks * sizeof(NodusBlockDesc));
+
+    act_bytes = dim * sizeof(float)
+              + dim * sizeof(float)
+              + dim * sizeof(float)
+              + (n_heads * head_dim) * sizeof(float)
+              + kv_dim * sizeof(float)
+              + kv_dim * sizeof(float)
+              + hidden_dim * sizeof(float)
+              + nodus_align4(hidden_dim * sizeof(uint16_t))
+              + max_d * sizeof(float)
+              + nodus_align4(max_d * sizeof(int8_t))
+              + seq_cap * sizeof(float);
+
+    kv_data_each = nodus_align4(n_blocks * seq_cap * kv_dim);
+    kv_scale_each = n_blocks * seq_cap * n_kv_heads * sizeof(float);
+    kv_total = 2u * (kv_data_each + kv_scale_each);
+
+    return meta_bytes + act_bytes + kv_total + slab;
+}
+
+int nodus_paged_init(NodusPagedRuntime* rt, NodusStorage* storage,
+                     uint8_t* sram_buf, size_t sram_size,
+                     uint32_t max_seq_len, size_t weight_slab_bytes) {
+    uint32_t tf_off;
+    size_t needed;
+    size_t offset = 0u;
+    size_t dim, hidden_dim, n_heads, n_kv_heads, head_dim, kv_dim, n_blocks, max_d, seq_cap;
+    size_t slab, kv_data_each, kv_scale_each;
+    uint32_t i;
+    uint32_t scale_cursor;
+    uint32_t bias_cursor;
+    int rc;
+
+    if (rt == NULL || storage == NULL || sram_buf == NULL) {
+        return NODUS_ERR_NULL;
+    }
+
+    rc = nodus_storage_read(storage, 0u, &rt->hdr, sizeof(NodusHeader));
+    if (rc != NODUS_OK) {
+        return rc;
+    }
+    if (rt->hdr.magic_number != NODUS_MAGIC_NUMBER) {
+        return NODUS_ERR_MAGIC;
+    }
+    if (rt->hdr.version != NODUS_FORMAT_VERSION_V5) {
+        return NODUS_ERR_VERSION;
+    }
+
+    rt->group_size = nodus_read_u32_le(rt->hdr.reserved);
+    rt->bias_table_offset = nodus_read_u32_le(rt->hdr.reserved + 4u);
+    rt->residual_table_offset = nodus_read_u32_le(rt->hdr.reserved + 8u);
+    rt->smooth_table_offset = nodus_read_u32_le(rt->hdr.reserved + 12u);
+    tf_off = nodus_read_u32_le(rt->hdr.reserved + 16u);
+    if (tf_off == 0u) {
+        return NODUS_ERR_INVALID;
+    }
+
+    rc = nodus_storage_read(storage, tf_off, &rt->tf, sizeof(NodusTransformerHeader));
+    if (rc != NODUS_OK) {
+        return rc;
+    }
+    if (rt->tf.n_blocks == 0u || rt->tf.dim == 0u || rt->tf.hidden_dim == 0u || rt->tf.vocab_size == 0u) {
+        return NODUS_ERR_INVALID;
+    }
+
+    seq_cap = (size_t)(max_seq_len > 0u ? max_seq_len : rt->hdr.seq_len);
+    slab = nodus_paged_min_slab(rt->tf.dim, rt->tf.hidden_dim);
+    if (weight_slab_bytes > slab) {
+        slab = nodus_align4(weight_slab_bytes);
+    }
+
+    needed = nodus_paged_sram_bytes(&rt->hdr, &rt->tf, (uint32_t)seq_cap, slab);
+    if (needed > sram_size) {
+        return NODUS_ERR_NOMEM;
+    }
+
+    rt->storage = storage;
+    rt->max_seq_len = (uint32_t)seq_cap;
+    rt->weight_slab_bytes = slab;
+    rt->sram_used_bytes = needed;
+
+    dim = (size_t)rt->tf.dim;
+    hidden_dim = (size_t)rt->tf.hidden_dim;
+    n_heads = (size_t)(rt->hdr.n_heads > 0u ? rt->hdr.n_heads : 1u);
+    n_kv_heads = (size_t)(rt->tf.n_kv_heads > 0u ? rt->tf.n_kv_heads : n_heads);
+    head_dim = (size_t)(rt->tf.head_dim > 0u ? rt->tf.head_dim : (dim / n_heads));
+    kv_dim = n_kv_heads * head_dim;
+    n_blocks = (size_t)rt->tf.n_blocks;
+    max_d = (dim > hidden_dim) ? dim : hidden_dim;
+    kv_data_each = nodus_align4(n_blocks * seq_cap * kv_dim);
+    kv_scale_each = n_blocks * seq_cap * n_kv_heads * sizeof(float);
+
+    rt->layer_index = (NodusLayerIndex*)(sram_buf + offset);
+    offset += nodus_align4((size_t)rt->hdr.n_layers * sizeof(NodusLayerIndex));
+    rt->blocks = (NodusBlockDesc*)(sram_buf + offset);
+    offset += nodus_align4(n_blocks * sizeof(NodusBlockDesc));
+
+    rt->x = (float*)(sram_buf + offset);
+    offset += dim * sizeof(float);
+    rt->xb = (float*)(sram_buf + offset);
+    offset += dim * sizeof(float);
+    rt->xb2 = (float*)(sram_buf + offset);
+    offset += dim * sizeof(float);
+    rt->q = (float*)(sram_buf + offset);
+    offset += (n_heads * head_dim) * sizeof(float);
+    rt->k = (float*)(sram_buf + offset);
+    offset += kv_dim * sizeof(float);
+    rt->v = (float*)(sram_buf + offset);
+    offset += kv_dim * sizeof(float);
+    rt->hb = (float*)(sram_buf + offset);
+    offset += hidden_dim * sizeof(float);
+    rt->active_idx = (uint16_t*)(sram_buf + offset);
+    offset += nodus_align4(hidden_dim * sizeof(uint16_t));
+    rt->scratch_f32 = (float*)(sram_buf + offset);
+    offset += max_d * sizeof(float);
+    rt->scratch_i8 = (int8_t*)(sram_buf + offset);
+    offset += nodus_align4(max_d * sizeof(int8_t));
+    rt->scores = (float*)(sram_buf + offset);
+    offset += seq_cap * sizeof(float);
+
+    rt->k_cache_i8 = (int8_t*)(sram_buf + offset);
+    offset += kv_data_each;
+    rt->v_cache_i8 = (int8_t*)(sram_buf + offset);
+    offset += kv_data_each;
+    rt->k_cache_scales = (float*)(sram_buf + offset);
+    offset += kv_scale_each;
+    rt->v_cache_scales = (float*)(sram_buf + offset);
+    offset += kv_scale_each;
+
+    rt->weight_slab = sram_buf + offset;
+
+    rc = nodus_storage_read(storage, rt->tf.blocks_offset, rt->blocks,
+                            n_blocks * sizeof(NodusBlockDesc));
+    if (rc != NODUS_OK) {
+        return rc;
+    }
+
+    scale_cursor = (uint32_t)sizeof(NodusHeader);
+    bias_cursor = rt->bias_table_offset;
+    for (i = 0u; i < rt->hdr.n_layers; ++i) {
+        NodusLayerDesc desc;
+        uint32_t n_grp;
+        rc = nodus_storage_read(storage,
+                                rt->hdr.layer_desc_offset + i * (uint32_t)sizeof(NodusLayerDesc),
+                                &desc, sizeof(NodusLayerDesc));
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        n_grp = (rt->group_size > 0u)
+              ? ((desc.in_features + rt->group_size - 1u) / rt->group_size)
+              : 1u;
+        rt->layer_index[i].in_features = desc.in_features;
+        rt->layer_index[i].out_features = desc.out_features;
+        rt->layer_index[i].weight_abs_offset = rt->hdr.weights_offset + desc.weight_offset;
+        rt->layer_index[i].scale_abs_offset = scale_cursor;
+        rt->layer_index[i].h_flags = desc.hadamard_block_size;
+        scale_cursor += desc.out_features * n_grp * (uint32_t)sizeof(float);
+
+        if ((desc.hadamard_block_size & NODUS_V3_FLAG_HAS_BIAS) != 0u && rt->bias_table_offset != 0u) {
+            rt->layer_index[i].bias_abs_offset = bias_cursor;
+            bias_cursor += desc.out_features * (uint32_t)sizeof(float);
+        } else {
+            rt->layer_index[i].bias_abs_offset = 0u;
+        }
+    }
+
+    return NODUS_OK;
+}
+
+static int nodus_paged_prepare_input(NodusPagedRuntime* rt, uint32_t layer_idx,
+                                     const float* in, float* out_scale_x) {
+    const NodusLayerIndex* li = &rt->layer_index[layer_idx];
+    int in_f = (int)li->in_features;
+    int h_block = (int)(li->h_flags & NODUS_V3_HBLOCK_MASK);
+    int i;
+    int rc;
+
+    if (rt->smooth_table_offset != 0u) {
+        uint32_t smooth_off = 0u;
+        rc = nodus_storage_read(rt->storage, rt->smooth_table_offset + layer_idx * 4u,
+                                &smooth_off, 4u);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        if (smooth_off != 0u) {
+            float* sm = (float*)rt->weight_slab;
+            rc = nodus_storage_read(rt->storage, smooth_off, sm, (size_t)in_f * sizeof(float));
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            for (i = 0; i < in_f; ++i) {
+                rt->scratch_f32[i] = in[i] / sm[i];
+            }
+        } else {
+            for (i = 0; i < in_f; ++i) {
+                rt->scratch_f32[i] = in[i];
+            }
+        }
+    } else {
+        for (i = 0; i < in_f; ++i) {
+            rt->scratch_f32[i] = in[i];
+        }
+    }
+
+    if (h_block > 1) {
+        rc = nodus_fwht_f32(rt->scratch_f32, in_f, h_block);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+    }
+
+    *out_scale_x = nodus_quantize_activation_int8(rt->scratch_i8, rt->scratch_f32, in_f);
+    return NODUS_OK;
+}
+
+static int nodus_paged_linear_dense(NodusPagedRuntime* rt, uint32_t layer_idx,
+                                    float* out, const float* in) {
+    const NodusLayerIndex* li = &rt->layer_index[layer_idx];
+    int in_f = (int)li->in_features;
+    int out_f = (int)li->out_features;
+    int g = (int)rt->group_size;
+    int n_groups = (g > 0 && g < in_f) ? ((in_f + g - 1) / g) : 1;
+    size_t row_bytes = (size_t)((in_f + 3) >> 2);
+    size_t scale_row_bytes = (size_t)n_groups * sizeof(float);
+    size_t per_row_need = row_bytes + scale_row_bytes;
+    int tile_rows;
+    float scale_x = 0.0f;
+    int r0;
+    int rc;
+
+    rc = nodus_paged_prepare_input(rt, layer_idx, in, &scale_x);
+    if (rc != NODUS_OK) {
+        return rc;
+    }
+
+    tile_rows = (int)(rt->weight_slab_bytes / (per_row_need > 0u ? per_row_need : 1u));
+    if (tile_rows < 1) {
+        tile_rows = 1;
+    }
+
+    for (r0 = 0; r0 < out_f; r0 += tile_rows) {
+        int count = out_f - r0;
+        uint8_t* w_tile;
+        float* s_tile;
+        if (count > tile_rows) {
+            count = tile_rows;
+        }
+        w_tile = rt->weight_slab;
+        s_tile = (float*)(rt->weight_slab + nodus_align4((size_t)count * row_bytes));
+        if ((size_t)((uint8_t*)s_tile - rt->weight_slab) + (size_t)count * scale_row_bytes > rt->weight_slab_bytes) {
+            count = 1;
+            s_tile = (float*)(rt->weight_slab + nodus_align4(row_bytes));
+        }
+
+        rc = nodus_storage_read(rt->storage,
+                                li->weight_abs_offset + (uint32_t)((size_t)r0 * row_bytes),
+                                w_tile, (size_t)count * row_bytes);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        rc = nodus_storage_read(rt->storage,
+                                li->scale_abs_offset + (uint32_t)((size_t)r0 * scale_row_bytes),
+                                s_tile, (size_t)count * scale_row_bytes);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+
+        if (n_groups > 1) {
+            nodus_matmul_158_grouped(out + r0, rt->scratch_i8, w_tile,
+                                     in_f, count, g, s_tile, scale_x);
+        } else {
+            nodus_matmul_158_per_row(out + r0, rt->scratch_i8, w_tile,
+                                     in_f, count, s_tile, scale_x);
+        }
+    }
+
+    if (rt->residual_table_offset != 0u) {
+        uint32_t rec[4];
+        rc = nodus_storage_read(rt->storage, rt->residual_table_offset + layer_idx * 16u, rec, 16u);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        if (rec[0] > 0u) {
+            uint32_t k_sal = rec[0];
+            uint32_t idx_off = rec[1];
+            uint32_t sc_off = rec[2];
+            uint32_t wt_off = rec[3];
+            uint32_t j;
+            float res_scale;
+            size_t res_row_bytes = (size_t)((k_sal + 3u) >> 2);
+            for (j = 0u; j < k_sal; ++j) {
+                uint32_t col = 0u;
+                rc = nodus_storage_read(rt->storage, idx_off + j * 4u, &col, 4u);
+                if (rc != NODUS_OK) {
+                    return rc;
+                }
+                rt->scratch_f32[j] = rt->scratch_f32[col];
+            }
+            res_scale = nodus_quantize_activation_int8(rt->scratch_i8, rt->scratch_f32, (int)k_sal);
+            for (r0 = 0; r0 < out_f; ++r0) {
+                float sc_r = 0.0f;
+                int32_t dot;
+                rc = nodus_storage_read(rt->storage, sc_off + (uint32_t)r0 * 4u, &sc_r, 4u);
+                if (rc != NODUS_OK) {
+                    return rc;
+                }
+                rc = nodus_storage_read(rt->storage, wt_off + (uint32_t)((size_t)r0 * res_row_bytes),
+                                        rt->weight_slab, res_row_bytes);
+                if (rc != NODUS_OK) {
+                    return rc;
+                }
+                dot = nodus_dot_row_158(rt->scratch_i8, rt->weight_slab, (int)k_sal);
+                out[r0] += (float)dot * (sc_r * res_scale);
+            }
+        }
+    }
+
+    if (li->bias_abs_offset != 0u) {
+        int b_tile = (int)(rt->weight_slab_bytes / sizeof(float));
+        if (b_tile < 1) {
+            b_tile = 1;
+        }
+        for (r0 = 0; r0 < out_f; r0 += b_tile) {
+            int count = out_f - r0;
+            if (count > b_tile) {
+                count = b_tile;
+            }
+            rc = nodus_storage_read(rt->storage, li->bias_abs_offset + (uint32_t)r0 * 4u,
+                                    rt->weight_slab, (size_t)count * sizeof(float));
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            nodus_add_bias_f32(out + r0, (const float*)rt->weight_slab, count);
+        }
+    }
+
+    return NODUS_OK;
+}
+
+static uint32_t nodus_select_active_neurons(const float* vals, uint32_t n,
+                                            float active_ratio, uint32_t min_active,
+                                            float gate_thresh, uint16_t* active_idx_out) {
+    uint32_t target_k;
+    float max_abs = 0.0f;
+    float lo, hi, mid;
+    uint32_t i, iter;
+    uint32_t gt_count = 0u;
+    uint32_t out_n = 0u;
+    uint32_t ties_allowed;
+
+    if (active_ratio >= 1.0f && gate_thresh <= 0.0f) {
+        for (i = 0u; i < n; ++i) {
+            active_idx_out[i] = (uint16_t)i;
+        }
+        return n;
+    }
+
+    target_k = (uint32_t)((float)n * active_ratio + 0.5f);
+    if (target_k < min_active) {
+        target_k = min_active;
+    }
+    if (target_k > n) {
+        target_k = n;
+    }
+
+    for (i = 0u; i < n; ++i) {
+        float a = vals[i] < 0.0f ? -vals[i] : vals[i];
+        if (a > max_abs) {
+            max_abs = a;
+        }
+    }
+
+    lo = 0.0f;
+    hi = max_abs;
+    for (iter = 0u; iter < 24u; ++iter) {
+        uint32_t cnt = 0u;
+        mid = 0.5f * (lo + hi);
+        for (i = 0u; i < n; ++i) {
+            float a = vals[i] < 0.0f ? -vals[i] : vals[i];
+            if (a >= mid) {
+                ++cnt;
+            }
+        }
+        if (cnt > target_k) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    mid = hi;
+    if (gate_thresh > mid) {
+        uint32_t above_thresh = 0u;
+        for (i = 0u; i < n; ++i) {
+            float a = vals[i] < 0.0f ? -vals[i] : vals[i];
+            if (a >= gate_thresh) {
+                ++above_thresh;
+            }
+        }
+        if (above_thresh >= min_active) {
+            mid = gate_thresh;
+            if (above_thresh < target_k) {
+                target_k = above_thresh;
+            }
+        }
+    }
+
+    for (i = 0u; i < n; ++i) {
+        float a = vals[i] < 0.0f ? -vals[i] : vals[i];
+        if (a > mid) {
+            ++gt_count;
+        }
+    }
+    ties_allowed = (target_k > gt_count) ? (target_k - gt_count) : 0u;
+
+    for (i = 0u; i < n && out_n < target_k; ++i) {
+        float a = vals[i] < 0.0f ? -vals[i] : vals[i];
+        if (a > mid) {
+            active_idx_out[out_n++] = (uint16_t)i;
+        } else if (a == mid && ties_allowed > 0u) {
+            active_idx_out[out_n++] = (uint16_t)i;
+            --ties_allowed;
+        }
+    }
+    return out_n;
+}
+
+static int nodus_paged_ffn_sparse(NodusPagedRuntime* rt, const NodusBlockDesc* blk,
+                                  const float* in_norm, float* out_vec,
+                                  const NodusExecConfig* cfg, NodusExecStats* stats) {
+    uint32_t dim = rt->tf.dim;
+    uint32_t hidden_dim = rt->tf.hidden_dim;
+    const NodusLayerIndex* up_li = &rt->layer_index[blk->up_proj];
+    const NodusLayerIndex* down_li = &rt->layer_index[blk->down_proj];
+    uint32_t n_active;
+    uint32_t a, i;
+    float scale_x_up = 0.0f;
+    int g = (int)rt->group_size;
+    int n_grp_up = (g > 0 && g < (int)dim) ? (((int)dim + g - 1) / g) : 1;
+    size_t up_row_bytes = (size_t)((dim + 3u) >> 2);
+    size_t up_scale_bytes = (size_t)n_grp_up * sizeof(float);
+    int rc;
+
+    rc = nodus_paged_linear_dense(rt, blk->gate_proj, rt->hb, in_norm);
+    if (rc != NODUS_OK) {
+        return rc;
+    }
+    for (i = 0u; i < hidden_dim; ++i) {
+        float v = rt->hb[i];
+        rt->hb[i] = v / (1.0f + nodus_expf(-v));
+    }
+
+    n_active = nodus_select_active_neurons(rt->hb, hidden_dim,
+                                           cfg->ffn_active_ratio,
+                                           cfg->ffn_min_active,
+                                           cfg->ffn_gate_threshold,
+                                           rt->active_idx);
+    if (stats != NULL) {
+        stats->ffn_neurons_total += (uint64_t)hidden_dim;
+        stats->ffn_neurons_executed += (uint64_t)n_active;
+        stats->ffn_neurons_skipped += (uint64_t)(hidden_dim - n_active);
+    }
+
+    rc = nodus_paged_prepare_input(rt, blk->up_proj, in_norm, &scale_x_up);
+    if (rc != NODUS_OK) {
+        return rc;
+    }
+    for (a = 0u; a < n_active; ++a) {
+        uint32_t j = (uint32_t)rt->active_idx[a];
+        uint8_t* w_row = rt->weight_slab;
+        float* s_row = (float*)(rt->weight_slab + nodus_align4(up_row_bytes));
+        float up_val = 0.0f;
+
+        rc = nodus_storage_read(rt->storage,
+                                up_li->weight_abs_offset + (uint32_t)((size_t)j * up_row_bytes),
+                                w_row, up_row_bytes);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        rc = nodus_storage_read(rt->storage,
+                                up_li->scale_abs_offset + (uint32_t)((size_t)j * up_scale_bytes),
+                                s_row, up_scale_bytes);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+
+        if (n_grp_up > 1) {
+            int grp;
+            float sum = 0.0f;
+            for (grp = 0; grp < n_grp_up; ++grp) {
+                int c0 = grp * g;
+                int c1 = c0 + g;
+                int32_t acc;
+                if (c1 > (int)dim) {
+                    c1 = (int)dim;
+                }
+                acc = nodus_dot_range_158(rt->scratch_i8, w_row, c0, c1);
+                sum += (float)acc * s_row[grp];
+            }
+            up_val = sum * scale_x_up;
+        } else {
+            int32_t acc = nodus_dot_row_158(rt->scratch_i8, w_row, (int)dim);
+            up_val = (float)acc * (s_row[0] * scale_x_up);
+        }
+
+        if (up_li->bias_abs_offset != 0u) {
+            float b_j = 0.0f;
+            rc = nodus_storage_read(rt->storage, up_li->bias_abs_offset + j * 4u, &b_j, 4u);
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            up_val += b_j;
+        }
+        rt->hb[j] *= up_val;
+    }
+
+    if ((down_li->h_flags & NODUS_V5_FLAG_COL_MAJOR) != 0u) {
+        size_t col_bytes = (size_t)((dim + 3u) >> 2);
+        int n_grp_dn = (g > 0 && g < (int)hidden_dim) ? (((int)hidden_dim + g - 1) / g) : 1;
+
+        for (i = 0u; i < dim; ++i) {
+            out_vec[i] = 0.0f;
+        }
+
+        if (n_grp_dn == 1) {
+            for (a = 0u; a < n_active; ++a) {
+                uint32_t j = (uint32_t)rt->active_idx[a];
+                float h_j = rt->hb[j];
+                rc = nodus_storage_read(rt->storage,
+                                        down_li->weight_abs_offset + (uint32_t)((size_t)j * col_bytes),
+                                        rt->weight_slab, col_bytes);
+                if (rc != NODUS_OK) {
+                    return rc;
+                }
+                for (i = 0u; i < dim; ++i) {
+                    uint8_t packed = rt->weight_slab[i >> 2];
+                    uint8_t w = (uint8_t)((packed >> ((i & 3u) << 1)) & 0x03u);
+                    if (w == 1u) {
+                        out_vec[i] += h_j;
+                    } else if (w == 2u) {
+                        out_vec[i] -= h_j;
+                    }
+                }
+            }
+            rc = nodus_storage_read(rt->storage, down_li->scale_abs_offset,
+                                    rt->weight_slab, (size_t)dim * sizeof(float));
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            for (i = 0u; i < dim; ++i) {
+                out_vec[i] *= ((const float*)rt->weight_slab)[i];
+            }
+        } else {
+            uint32_t cursor = 0u;
+            while (cursor < n_active) {
+                int cur_grp = (int)rt->active_idx[cursor] / g;
+                for (i = 0u; i < dim; ++i) {
+                    rt->scratch_f32[i] = 0.0f;
+                }
+                while (cursor < n_active && ((int)rt->active_idx[cursor] / g) == cur_grp) {
+                    uint32_t j = (uint32_t)rt->active_idx[cursor];
+                    float h_j = rt->hb[j];
+                    rc = nodus_storage_read(rt->storage,
+                                            down_li->weight_abs_offset + (uint32_t)((size_t)j * col_bytes),
+                                            rt->weight_slab, col_bytes);
+                    if (rc != NODUS_OK) {
+                        return rc;
+                    }
+                    for (i = 0u; i < dim; ++i) {
+                        uint8_t packed = rt->weight_slab[i >> 2];
+                        uint8_t w = (uint8_t)((packed >> ((i & 3u) << 1)) & 0x03u);
+                        if (w == 1u) {
+                            rt->scratch_f32[i] += h_j;
+                        } else if (w == 2u) {
+                            rt->scratch_f32[i] -= h_j;
+                        }
+                    }
+                    ++cursor;
+                }
+                for (i = 0u; i < dim; ++i) {
+                    float sc_ig = 0.0f;
+                    uint32_t sc_off = down_li->scale_abs_offset
+                                    + (uint32_t)(((size_t)i * (size_t)n_grp_dn + (size_t)cur_grp) * sizeof(float));
+                    rc = nodus_storage_read(rt->storage, sc_off, &sc_ig, sizeof(float));
+                    if (rc != NODUS_OK) {
+                        return rc;
+                    }
+                    out_vec[i] += rt->scratch_f32[i] * sc_ig;
+                }
+            }
+        }
+
+        if (down_li->bias_abs_offset != 0u) {
+            rc = nodus_storage_read(rt->storage, down_li->bias_abs_offset,
+                                    rt->weight_slab, (size_t)dim * sizeof(float));
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            nodus_add_bias_f32(out_vec, (const float*)rt->weight_slab, (int)dim);
+        }
+    } else {
+        uint32_t cursor = 0u;
+        for (i = 0u; i < hidden_dim; ++i) {
+            if (cursor < n_active && (uint32_t)rt->active_idx[cursor] == i) {
+                ++cursor;
+            } else {
+                rt->hb[i] = 0.0f;
+            }
+        }
+        rc = nodus_paged_linear_dense(rt, blk->down_proj, out_vec, rt->hb);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+    }
+
+    return NODUS_OK;
+}
+
+static void nodus_attention_gqa_i8(NodusPagedRuntime* rt, uint32_t block_idx, uint32_t pos) {
+    uint32_t n_heads = rt->hdr.n_heads > 0u ? rt->hdr.n_heads : 1u;
+    uint32_t n_kv_heads = rt->tf.n_kv_heads > 0u ? rt->tf.n_kv_heads : n_heads;
+    uint32_t head_dim = rt->tf.head_dim;
+    uint32_t kv_dim = n_kv_heads * head_dim;
+    uint32_t kv_mul = n_heads / n_kv_heads;
+    uint32_t seq_cap = rt->max_seq_len;
+    size_t blk_data_base = (size_t)block_idx * (size_t)seq_cap * (size_t)kv_dim;
+    size_t blk_scale_base = (size_t)block_idx * (size_t)seq_cap * (size_t)n_kv_heads;
+    float inv_sqrt_d = 1.0f / nodus_sqrtf((float)head_dim);
+    uint32_t kv_h, h, t, d;
+
+    for (kv_h = 0u; kv_h < n_kv_heads; ++kv_h) {
+        size_t pos_off = blk_data_base + (size_t)pos * (size_t)kv_dim + (size_t)kv_h * (size_t)head_dim;
+        size_t sc_off = blk_scale_base + (size_t)pos * (size_t)n_kv_heads + (size_t)kv_h;
+        rt->k_cache_scales[sc_off] = nodus_quantize_activation_int8(
+            rt->k_cache_i8 + pos_off, rt->k + (size_t)kv_h * (size_t)head_dim, (int)head_dim
+        );
+        rt->v_cache_scales[sc_off] = nodus_quantize_activation_int8(
+            rt->v_cache_i8 + pos_off, rt->v + (size_t)kv_h * (size_t)head_dim, (int)head_dim
+        );
+    }
+
+    for (h = 0u; h < n_heads; ++h) {
+        const float* qh = rt->q + (size_t)h * (size_t)head_dim;
+        float* oh = rt->xb + (size_t)h * (size_t)head_dim;
+        uint32_t kh_idx = h / kv_mul;
+
+        for (t = 0u; t <= pos; ++t) {
+            size_t pos_off = blk_data_base + (size_t)t * (size_t)kv_dim + (size_t)kh_idx * (size_t)head_dim;
+            size_t sc_off = blk_scale_base + (size_t)t * (size_t)n_kv_heads + (size_t)kh_idx;
+            const int8_t* kh = rt->k_cache_i8 + pos_off;
+            float dot = 0.0f;
+            for (d = 0u; d < head_dim; ++d) {
+                dot += qh[d] * (float)kh[d];
+            }
+            rt->scores[t] = dot * (rt->k_cache_scales[sc_off] * inv_sqrt_d);
+        }
+
+        nodus_softmax_f32(rt->scores, (int)(pos + 1u));
+
+        for (d = 0u; d < head_dim; ++d) {
+            oh[d] = 0.0f;
+        }
+        for (t = 0u; t <= pos; ++t) {
+            size_t pos_off = blk_data_base + (size_t)t * (size_t)kv_dim + (size_t)kh_idx * (size_t)head_dim;
+            size_t sc_off = blk_scale_base + (size_t)t * (size_t)n_kv_heads + (size_t)kh_idx;
+            const int8_t* vh = rt->v_cache_i8 + pos_off;
+            float w = rt->scores[t] * rt->v_cache_scales[sc_off];
+            for (d = 0u; d < head_dim; ++d) {
+                oh[d] += w * (float)vh[d];
+            }
+        }
+    }
+}
+
+static uint64_t nodus_estimate_dense_token_bytes(const NodusPagedRuntime* rt) {
+    uint64_t total = 0u;
+    uint32_t i;
+    uint32_t g = rt->group_size;
+    total += (uint64_t)rt->tf.dim + 4u;
+    for (i = 0u; i < rt->hdr.n_layers; ++i) {
+        const NodusLayerIndex* li = &rt->layer_index[i];
+        uint32_t n_grp = (g > 0u && g < li->in_features) ? ((li->in_features + g - 1u) / g) : 1u;
+        uint64_t w_bytes = ((li->h_flags & NODUS_V5_FLAG_COL_MAJOR) != 0u)
+                         ? (uint64_t)li->in_features * (uint64_t)((li->out_features + 3u) >> 2)
+                         : (uint64_t)li->out_features * (uint64_t)((li->in_features + 3u) >> 2);
+        total += w_bytes + (uint64_t)li->out_features * (uint64_t)n_grp * 4u;
+        if (li->bias_abs_offset != 0u) {
+            total += (uint64_t)li->out_features * 4u;
+        }
+    }
+    for (i = 0u; i < rt->tf.n_blocks; ++i) {
+        if (rt->blocks[i].attn_norm_offset != 0u) {
+            total += (uint64_t)rt->tf.dim * 4u;
+        }
+        if (rt->blocks[i].ffn_norm_offset != 0u) {
+            total += (uint64_t)rt->tf.dim * 4u;
+        }
+    }
+    if (rt->tf.final_norm_offset != 0u) {
+        total += (uint64_t)rt->tf.dim * 4u;
+    }
+    if (rt->tf.lm_head_data_offset != 0u) {
+        total += (uint64_t)rt->tf.vocab_size * ((uint64_t)rt->tf.dim + 4u);
+    }
+    return total;
+}
+
+int nodus_paged_forward_token(NodusPagedRuntime* rt, uint32_t token_id, uint32_t pos,
+                              const NodusExecConfig* cfg_in,
+                              float* logits_out, uint32_t* argmax_token_out,
+                              NodusExecStats* stats_out) {
+    NodusExecConfig cfg;
+    NodusExecStats local_stats;
+    uint64_t bytes_before;
+    uint32_t calls_before;
+    uint32_t dim, vocab_size, b, i;
+    int rc;
+
+    if (rt == NULL || rt->storage == NULL) {
+        return NODUS_ERR_NULL;
+    }
+    if (token_id >= rt->tf.vocab_size || pos >= rt->max_seq_len) {
+        return NODUS_ERR_INVALID;
+    }
+
+    if (cfg_in != NULL) {
+        cfg = *cfg_in;
+    } else {
+        nodus_exec_config_default(&cfg);
+    }
+
+    local_stats.storage_bytes_read = 0u;
+    local_stats.dense_bytes_baseline = nodus_estimate_dense_token_bytes(rt);
+    local_stats.storage_read_calls = 0u;
+    local_stats.ffn_neurons_total = 0u;
+    local_stats.ffn_neurons_executed = 0u;
+    local_stats.ffn_neurons_skipped = 0u;
+    local_stats.blocks_executed = 0u;
+    local_stats.blocks_skipped = 0u;
+    local_stats.sram_used_bytes = rt->sram_used_bytes;
+
+    bytes_before = rt->storage->bytes_read;
+    calls_before = rt->storage->read_calls;
+
+    dim = rt->tf.dim;
+    vocab_size = rt->tf.vocab_size;
+
+    if (rt->tf.embed_data_offset != 0u && rt->tf.embed_scales_offset != 0u) {
+        float emb_scale = 0.0f;
+        int8_t* emb_i8 = (int8_t*)rt->weight_slab;
+        rc = nodus_storage_read(rt->storage, rt->tf.embed_scales_offset + token_id * 4u,
+                                &emb_scale, 4u);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        rc = nodus_storage_read(rt->storage, rt->tf.embed_data_offset + token_id * dim,
+                                emb_i8, (size_t)dim);
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        for (i = 0u; i < dim; ++i) {
+            rt->x[i] = (float)emb_i8[i] * emb_scale;
+        }
+    } else {
+        for (i = 0u; i < dim; ++i) {
+            rt->x[i] = 0.0f;
+        }
+    }
+
+    for (b = 0u; b < rt->tf.n_blocks; ++b) {
+        const NodusBlockDesc* blk = &rt->blocks[b];
+        float norm_before = 0.0f;
+        float delta_norm = 0.0f;
+
+        if (cfg.early_exit_delta_tol > 0.0f && b >= cfg.early_exit_min_blocks) {
+            for (i = 0u; i < dim; ++i) {
+                norm_before += rt->x[i] * rt->x[i];
+            }
+        }
+
+        if (blk->attn_norm_offset != 0u) {
+            rc = nodus_storage_read(rt->storage, blk->attn_norm_offset,
+                                    rt->weight_slab, (size_t)dim * sizeof(float));
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            nodus_rmsnorm_f32(rt->xb, rt->x, (const float*)rt->weight_slab,
+                              (int)dim, rt->tf.rms_norm_eps);
+        } else {
+            nodus_rmsnorm_f32(rt->xb, rt->x, NULL, (int)dim, rt->tf.rms_norm_eps);
+        }
+
+        rc = nodus_paged_linear_dense(rt, blk->q_proj, rt->q, rt->xb);
+        if (rc != NODUS_OK) return rc;
+        rc = nodus_paged_linear_dense(rt, blk->k_proj, rt->k, rt->xb);
+        if (rc != NODUS_OK) return rc;
+        rc = nodus_paged_linear_dense(rt, blk->v_proj, rt->v, rt->xb);
+        if (rc != NODUS_OK) return rc;
+
+        nodus_rope_f32(rt->q, (int)rt->hdr.n_heads, (int)rt->tf.head_dim,
+                       (int)pos, rt->tf.rope_theta);
+        nodus_rope_f32(rt->k, (int)rt->tf.n_kv_heads, (int)rt->tf.head_dim,
+                       (int)pos, rt->tf.rope_theta);
+        nodus_attention_gqa_i8(rt, b, pos);
+
+        rc = nodus_paged_linear_dense(rt, blk->o_proj, rt->xb2, rt->xb);
+        if (rc != NODUS_OK) return rc;
+        nodus_residual_add_f32(rt->x, rt->x, rt->xb2, (int)dim);
+
+        if (blk->ffn_norm_offset != 0u) {
+            rc = nodus_storage_read(rt->storage, blk->ffn_norm_offset,
+                                    rt->weight_slab, (size_t)dim * sizeof(float));
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            nodus_rmsnorm_f32(rt->xb, rt->x, (const float*)rt->weight_slab,
+                              (int)dim, rt->tf.rms_norm_eps);
+        } else {
+            nodus_rmsnorm_f32(rt->xb, rt->x, NULL, (int)dim, rt->tf.rms_norm_eps);
+        }
+
+        rc = nodus_paged_ffn_sparse(rt, blk, rt->xb, rt->xb2, &cfg, &local_stats);
+        if (rc != NODUS_OK) return rc;
+        nodus_residual_add_f32(rt->x, rt->x, rt->xb2, (int)dim);
+        local_stats.blocks_executed += 1u;
+
+        if (cfg.early_exit_delta_tol > 0.0f && b >= cfg.early_exit_min_blocks && b + 1u < rt->tf.n_blocks) {
+            for (i = 0u; i < dim; ++i) {
+                delta_norm += rt->xb2[i] * rt->xb2[i];
+            }
+            if (norm_before > 1e-12f &&
+                nodus_sqrtf(delta_norm / norm_before) < cfg.early_exit_delta_tol) {
+                local_stats.blocks_skipped = rt->tf.n_blocks - (b + 1u);
+                break;
+            }
+        }
+    }
+
+    if (rt->tf.final_norm_offset != 0u) {
+        rc = nodus_storage_read(rt->storage, rt->tf.final_norm_offset,
+                                rt->weight_slab, (size_t)dim * sizeof(float));
+        if (rc != NODUS_OK) {
+            return rc;
+        }
+        nodus_rmsnorm_f32(rt->xb, rt->x, (const float*)rt->weight_slab,
+                          (int)dim, rt->tf.rms_norm_eps);
+    } else {
+        nodus_rmsnorm_f32(rt->xb, rt->x, NULL, (int)dim, rt->tf.rms_norm_eps);
+    }
+
+    if (rt->tf.lm_head_data_offset != 0u && rt->tf.lm_head_scales_offset != 0u) {
+        size_t per_tok = (size_t)dim + sizeof(float);
+        uint32_t chunk_rows = (uint32_t)(rt->weight_slab_bytes / per_tok);
+        uint32_t v0;
+        uint32_t best_tok = 0u;
+        float best_val = -1e30f;
+
+        if (chunk_rows < 1u) {
+            chunk_rows = 1u;
+        }
+        for (v0 = 0u; v0 < vocab_size; v0 += chunk_rows) {
+            uint32_t cnt = vocab_size - v0;
+            int8_t* w_chunk;
+            float* s_chunk;
+            uint32_t r;
+            if (cnt > chunk_rows) {
+                cnt = chunk_rows;
+            }
+            w_chunk = (int8_t*)rt->weight_slab;
+            s_chunk = (float*)(rt->weight_slab + nodus_align4((size_t)cnt * (size_t)dim));
+            if ((size_t)((uint8_t*)s_chunk - rt->weight_slab) + (size_t)cnt * sizeof(float) > rt->weight_slab_bytes) {
+                cnt = 1u;
+                s_chunk = (float*)(rt->weight_slab + nodus_align4((size_t)dim));
+            }
+            rc = nodus_storage_read(rt->storage,
+                                    rt->tf.lm_head_data_offset + v0 * dim,
+                                    w_chunk, (size_t)cnt * (size_t)dim);
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            rc = nodus_storage_read(rt->storage,
+                                    rt->tf.lm_head_scales_offset + v0 * 4u,
+                                    s_chunk, (size_t)cnt * sizeof(float));
+            if (rc != NODUS_OK) {
+                return rc;
+            }
+            for (r = 0u; r < cnt; ++r) {
+                const int8_t* w_row = w_chunk + (size_t)r * (size_t)dim;
+                float dot = 0.0f;
+                float logit;
+                for (i = 0u; i < dim; ++i) {
+                    dot += rt->xb[i] * (float)w_row[i];
+                }
+                logit = dot * s_chunk[r];
+                if (logits_out != NULL) {
+                    logits_out[v0 + r] = logit;
+                }
+                if ((v0 + r) == 0u || logit > best_val) {
+                    best_val = logit;
+                    best_tok = v0 + r;
+                }
+            }
+        }
+        if (argmax_token_out != NULL) {
+            *argmax_token_out = best_tok;
+        }
+    }
+
+    local_stats.storage_bytes_read = rt->storage->bytes_read - bytes_before;
+    local_stats.storage_read_calls = rt->storage->read_calls - calls_before;
+    if (stats_out != NULL) {
+        *stats_out = local_stats;
     }
 
     return NODUS_OK;
